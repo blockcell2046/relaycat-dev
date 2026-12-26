@@ -2160,16 +2160,20 @@ async function addCustomTool() {
   const cmd = ($("#set-tool-cmd") as HTMLInputElement).value.trim();
   const argsRaw = ($("#set-tool-args") as HTMLInputElement).value.trim();
   if (!name || !cmd) {
-    await showNoticeDialog(t("settings"), t("tool_need_name_cmd"));
+    await showNoticeDialog(t("set_title"), t("tool_need_name_cmd"));
     return;
   }
-  if (name.length > 32 || !/^[a-z0-9][a-z0-9._-]*$/.test(name)) {
-    await showNoticeDialog(t("settings"), t("tool_bad_name"));
+  if (name.length > 32) {
+    await showNoticeDialog(t("set_title"), t("tool_name_too_long"));
+    return;
+  }
+  if (!/^[a-z0-9][a-z0-9._-]*$/.test(name)) {
+    await showNoticeDialog(t("set_title"), t("tool_bad_name"));
     return;
   }
   config = await invoke<ConfigDto>("get_config");
   if (tools.some((tool) => tool.name === name)) {
-    await showNoticeDialog(t("settings"), t("tool_exists", name));
+    await showNoticeDialog(t("set_title"), t("tool_exists", name));
     return;
   }
   const args = splitToolArgs(argsRaw);

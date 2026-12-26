@@ -331,6 +331,7 @@ export const I18N: Record<Lang, Record<string, string>> = {
     fav_remove_confirm: "确定要从收藏中删除 {0} 吗？",
     tool_need_name_cmd: "工具需要填写名称（小写字母/数字）和命令。",
     tool_bad_name: "名称必须以小写字母或数字开头，仅含 a-z 0-9 . _ -。",
+    tool_name_too_long: "工具名称最多 32 个字符。",
     tool_exists: "已存在名为 {0} 的工具。",
 
     // diagnostics
@@ -844,6 +845,7 @@ export const I18N: Record<Lang, Record<string, string>> = {
     fav_remove_confirm: "Remove {0} from favorites?",
     tool_need_name_cmd: "A tool needs a name (lowercase letters/digits) and a command.",
     tool_bad_name: "Name must start with a lowercase letter or digit and contain only a-z 0-9 . _ -.",
+    tool_name_too_long: "Tool names can contain at most 32 characters.",
     tool_exists: "A tool named {0} already exists.",
 
     diag_title: "Diagnostics",
