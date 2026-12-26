@@ -19,10 +19,11 @@ import {
   type RelayCompatibilityCheck,
 } from "./relay-compatibility";
 import { MAX_TAB_COUNT, canCreateTab } from "./tab-limit";
+import { createWithCancellation } from "./session-lifecycle";
 import { tabScrollState } from "./tab-scroll";
 import { shouldApplyRelaySnapshot } from "./relay-state";
 import { projectRowMenuItems } from "./project-row-menu";
-import { restoreTerminalFocusAfterOverlayClose } from "./pairing-focus";
+import { isCurrentPairingRender, restoreTerminalFocusAfterOverlayClose } from "./pairing-focus";
 import { runSplitAction } from "./split-action";
 import {
   attachTerminalImeHandler,
@@ -97,6 +98,7 @@ interface Tab {
   sidePanelMode: "files" | "git" | "history" | "shell" | null;
   inputQueue: Promise<void>;
   inputGeneration: number;
+  closing: boolean;
 }
 
 const MAX_PASTE_BYTES = 2 * 1024 * 1024;
@@ -278,6 +280,7 @@ let config: ConfigDto = {
 let selectedTool = "shell";
 let selectedProject = "";
 let pairingTabId: string | null = null;
+let pairingRenderSequence = 0;
 let diagTimer: number | null = null;
 let pairCountdownTimer: number | null = null;
 let tabMenuEl: HTMLDivElement | null = null;
@@ -760,6 +763,7 @@ async function createTab(tool: string, project: string, relay: string) {
     sidePanelMode: null,
     inputQueue: Promise.resolve(),
     inputGeneration: 0,
+    closing: false,
   };
   tabs.push(tab);
   appendTermToolRail(tab);
@@ -814,6 +818,7 @@ async function createTab(tool: string, project: string, relay: string) {
 
   if (relay) {
     const compatibility = await relayCompatibility(relay);
+    if (tab.closing || !tabs.includes(tab)) return;
     if (compatibility.status === "incompatible") {
       tab.mode = "relay";
       tab.state = "exited";
@@ -836,24 +841,30 @@ async function createTab(tool: string, project: string, relay: string) {
     }
   }
 
+  if (tab.closing || !tabs.includes(tab)) return;
   try {
-    const info = await invoke<SessionInfo>("create_session", {
-      opts: {
-        id,
-        tool,
-        project: project || null,
-        relay: relay || null,
-        rows: term.rows,
-        cols: term.cols,
-      },
-    });
+    const info = await createWithCancellation(
+      () => invoke<SessionInfo>("create_session", {
+        opts: {
+          id,
+          tool,
+          project: project || null,
+          relay: relay || null,
+          rows: term.rows,
+          cols: term.cols,
+        },
+      }),
+      () => !tab.closing && tabs.includes(tab),
+      () => invoke("close_session", { id }),
+    );
+    if (!info) return;
     tab.title = info.title;
     tab.mode = info.mode;
     if (info.mode === "relay") {
       // A state event can arrive while create_session is still resolving.
       // Never overwrite an already-applied IPC snapshot with local `wait`.
-      if (tab.relayRevision === 0) tab.state = "wait";
-    } else {
+      if (tab.relayRevision === 0 && tab.state !== "exited") tab.state = "wait";
+    } else if (tab.state !== "exited") {
       tab.state = "local";
     }
     tab.logPath = info.log_path || undefined;
@@ -863,9 +874,13 @@ async function createTab(tool: string, project: string, relay: string) {
       const snapshot = await invoke<RelayEvent | null>("get_relay_state", { id: tab.id }).catch(
         () => null,
       );
-      if (snapshot) applyRelayEvent(snapshot);
+      if (snapshot && !tab.closing) applyRelayEvent(snapshot);
     }
   } catch (e) {
+    if (tab.closing || !tabs.includes(tab)) {
+      console.error("session cleanup failed", e);
+      return;
+    }
     term.writeln(`\x1b[31m${t("launch_failed", String(e))}\x1b[0m`);
     tab.state = "exited";
     tab.id = `failed-${Date.now()}`;
@@ -879,7 +894,7 @@ async function createTab(tool: string, project: string, relay: string) {
     return;
   }
 
-  if (relay) openPairingOverlay(tab);
+  if (relay && !tab.closing && tabs.includes(tab)) openPairingOverlay(tab);
 }
 
 async function reopenTab(tab: Tab) {
@@ -1364,7 +1379,7 @@ async function closeTab(id: string, force = false) {
   let idx = tabs.findIndex((t) => t.id === id);
   if (idx < 0) return;
   const tab = tabs[idx];
-  tab.inputGeneration += 1;
+  if (tab.closing) return;
   if (!force && tab.state !== "exited" && !tab.id.startsWith("failed-")) {
     const ok = await confirmDialog({
       title: t("close_confirm_title"),
@@ -1375,9 +1390,13 @@ async function closeTab(id: string, force = false) {
     if (!ok) return;
     // The tab list may have shifted while the dialog was open.
     idx = tabs.findIndex((t) => t.id === id);
-    if (idx < 0) return;
+    if (idx < 0 || tab.closing) return;
   }
+  tab.closing = true;
+  tab.inputGeneration += 1;
   await embeddedShellPanel?.closeForSession(id);
+  idx = tabs.indexOf(tab);
+  if (idx < 0) return;
   tabs.splice(idx, 1);
   if (tab.id && !tab.id.startsWith("failed-"))
     invoke("close_session", { id: tab.id }).catch(() => {});
@@ -1742,6 +1761,7 @@ function showPairingError(tab: Tab, reason: "relay" | "tool" = "relay") {
 // short countdown, so a successful scan gives clear feedback and gets out of
 // the way on its own.
 function showPairingSuccess(tab: Tab) {
+  pairingRenderSequence += 1;
   setPairView("success");
   let remain = 3;
   const cd = $("#pair-countdown");
@@ -1766,6 +1786,7 @@ function focusActiveTerminal() {
 }
 
 async function renderPairingOverlay(tab: Tab) {
+  const sequence = ++pairingRenderSequence;
   const copyBtn = $("#pair-copy") as HTMLButtonElement;
   // No pairing URL yet: the relay child is still connecting. Show the progress
   // bar + "connecting to relay" log instead of a blank QR placeholder.
@@ -1782,8 +1803,12 @@ async function renderPairingOverlay(tab: Tab) {
   const url = tab.pairUrl;
   try {
     const svg = await invoke<string>("render_qr", { data: url });
+    if (!isCurrentPairingRender(sequence, pairingRenderSequence, tab.id,
+      pairingTabId, $("#ov-pair").classList.contains("show"))) return;
     $("#qr-svg").innerHTML = svg;
   } catch (e) {
+    if (!isCurrentPairingRender(sequence, pairingRenderSequence, tab.id,
+      pairingTabId, $("#ov-pair").classList.contains("show"))) return;
     console.error("render_qr failed", e);
   }
   const qrbox = $("#qrbox") as HTMLElement;
@@ -2000,6 +2025,15 @@ async function exportDiagnostics() {
       logPath,
     });
     const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const confirmed = await confirmDialog({
+      title: t("nav_diag"),
+      message: t("diag_export_review_warning"),
+      okLabel: t("diag_export_continue"),
+    });
+    if (!confirmed) {
+      status.textContent = "";
+      return;
+    }
     const dest = await saveDialog({
       defaultPath: `relaycat-diagnostics-${stamp}.txt`,
       filters: [{ name: "Text", extensions: ["txt"] }],
@@ -2129,12 +2163,12 @@ async function addCustomTool() {
     await showNoticeDialog(t("settings"), t("tool_need_name_cmd"));
     return;
   }
-  if (!/^[a-z0-9][a-z0-9._-]*$/.test(name)) {
+  if (name.length > 32 || !/^[a-z0-9][a-z0-9._-]*$/.test(name)) {
     await showNoticeDialog(t("settings"), t("tool_bad_name"));
     return;
   }
   config = await invoke<ConfigDto>("get_config");
-  if (config.tools.some((x) => x.name === name)) {
+  if (tools.some((tool) => tool.name === name)) {
     await showNoticeDialog(t("settings"), t("tool_exists", name));
     return;
   }
@@ -2270,6 +2304,7 @@ function wireEvents() {
 
 // Latest update found by the Tauri updater (self-update of the GUI app).
 let pendingUpdate: Update | null = null;
+let updateInstalled = false;
 
 async function checkUpdate() {
   // Launch-time silent check; surface a banner if a new version is available.
@@ -2308,6 +2343,12 @@ async function openAbout() {
 async function checkUpdateInteractive() {
   const status = $("#about-update-status");
   const installBtn = $<HTMLButtonElement>("#btn-install-update");
+  if (updateInstalled) {
+    status.textContent = t("about_restart_later");
+    installBtn.textContent = t("about_restart_now");
+    installBtn.hidden = false;
+    return;
+  }
   const notes = $("#about-update-notes");
   installBtn.hidden = true;
   notes.hidden = true;
@@ -2343,7 +2384,7 @@ async function installPendingUpdate() {
   let downloaded = 0;
   let total = 0;
   try {
-    await pendingUpdate.downloadAndInstall((event: DownloadEvent) => {
+    if (!updateInstalled) await pendingUpdate.downloadAndInstall((event: DownloadEvent) => {
       switch (event.event) {
         case "Started":
           total = event.data.contentLength ?? 0;
@@ -2361,6 +2402,21 @@ async function installPendingUpdate() {
           break;
       }
     });
+    updateInstalled = true;
+    installBtn.textContent = t("about_restart_now");
+    if (runningTabs() > 0 || (embeddedShellPanel?.runningCount() ?? 0) > 0) {
+      const confirmed = await confirmDialog({
+        title: t("quit_confirm_title"),
+        message: t("about_restart_sessions_confirm"),
+        okLabel: t("about_restart_now"),
+        danger: true,
+      });
+      if (!confirmed) {
+        status.textContent = t("about_restart_later");
+        installBtn.disabled = false;
+        return;
+      }
+    }
     status.textContent = t("about_restart");
     await relaunch();
   } catch {

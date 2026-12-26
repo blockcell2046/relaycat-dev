@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-use super::runner::{git_output, git_text, project_root};
+use super::runner::{git_output, git_text, project_root, require_repository_root};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct GitRefDto {
@@ -117,6 +117,7 @@ fn checkout_args(reference: &str, track: bool) -> Result<Vec<&str>, String> {
 
 pub(super) fn checkout_ref(project: &str, reference: &str, track: bool) -> Result<(), String> {
     let root = project_root(project)?;
+    require_repository_root(&root, "checkout")?;
     let args = checkout_args(reference, track)?;
     let output = git_output(&root, &args)?;
     if output.status.success() {

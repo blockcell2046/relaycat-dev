@@ -24,6 +24,22 @@ pub fn project_root(project: &str) -> Result<PathBuf, String> {
     Ok(root)
 }
 
+pub fn require_repository_root(project: &Path, operation: &str) -> Result<(), String> {
+    let output = git_output(project, &["rev-parse", "--show-toplevel"])?;
+    if !output.status.success() {
+        return Err("current project is not a Git repository".into());
+    }
+    let repository_root = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    if repository_root != project {
+        return Err(format!(
+            "{operation} affects the whole repository; open the repository root to continue"
+        ));
+    }
+    Ok(())
+}
+
 pub fn git_output(project: &Path, args: &[&str]) -> Result<Output, String> {
     git_output_with_timeout(project, args, DEFAULT_GIT_TIMEOUT)
 }

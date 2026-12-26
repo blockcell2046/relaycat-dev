@@ -134,7 +134,12 @@ pub fn evaluate_relay_health(
     if let Some(minimum) = health.min_gui_version.as_deref() {
         let current = Version::parse(gui_version);
         let required = Version::parse(minimum);
-        if matches!((current, required), (Ok(current), Ok(required)) if current < required) {
+        let (Ok(current), Ok(required)) = (current, required) else {
+            return RelayCompatibilityCheck::unverified(
+                "invalid relay GUI version requirement".into(),
+            );
+        };
+        if current < required {
             return RelayCompatibilityCheck::incompatible(
                 "upgrade_gui",
                 &health.version,
@@ -148,7 +153,12 @@ pub fn evaluate_relay_health(
     if let Some(minimum) = health.min_cli_version.as_deref() {
         let current = Version::parse(cli_version);
         let required = Version::parse(minimum);
-        if matches!((current, required), (Ok(current), Ok(required)) if current < required) {
+        let (Ok(current), Ok(required)) = (current, required) else {
+            return RelayCompatibilityCheck::unverified(
+                "invalid relay CLI version requirement".into(),
+            );
+        };
+        if current < required {
             return RelayCompatibilityCheck::incompatible(
                 "upgrade_gui",
                 &health.version,
@@ -325,8 +335,7 @@ mod relay_compatibility_tests {
 
     #[test]
     fn asks_for_gui_upgrade_when_gui_is_below_server_minimum() {
-        let result =
-            evaluate_relay_health(&health(Some(1), Some("0.1.6"), None), "0.1.5", "0.1.2");
+        let result = evaluate_relay_health(&health(Some(1), Some("0.1.6"), None), "0.1.5", "0.1.2");
         assert_eq!(result.status, RelayCompatibilityStatus::Incompatible);
         assert_eq!(result.action.as_deref(), Some("upgrade_gui"));
     }
@@ -341,11 +350,7 @@ mod relay_compatibility_tests {
 
     #[test]
     fn asks_for_gui_upgrade_when_embedded_cli_is_below_server_minimum() {
-        let result = evaluate_relay_health(
-            &health(Some(1), None, Some("0.1.3")),
-            "0.1.5",
-            "0.1.2",
-        );
+        let result = evaluate_relay_health(&health(Some(1), None, Some("0.1.3")), "0.1.5", "0.1.2");
         assert_eq!(result.status, RelayCompatibilityStatus::Incompatible);
         assert_eq!(result.action.as_deref(), Some("upgrade_gui"));
     }
@@ -361,6 +366,18 @@ mod relay_compatibility_tests {
         assert_eq!(
             relay_health_url("ws://127.0.0.1:8787").unwrap().as_str(),
             "http://127.0.0.1:8787/",
+        );
+    }
+
+    #[test]
+    fn malformed_minimum_versions_are_unverified() {
+        assert_eq!(
+            evaluate_relay_health(&health(Some(1), Some("invalid"), None), "0.2.1", "0.1.7").status,
+            RelayCompatibilityStatus::Unverified
+        );
+        assert_eq!(
+            evaluate_relay_health(&health(Some(1), None, Some("invalid")), "0.2.1", "0.1.7").status,
+            RelayCompatibilityStatus::Unverified
         );
     }
 

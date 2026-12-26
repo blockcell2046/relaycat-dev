@@ -7,7 +7,7 @@
 //! so the GUI never needs to locate or spawn a separately compiled `relaycat`
 //! executable.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -439,7 +439,7 @@ fn receive_gui_workspace_terminal_commands(
     let mut line = String::new();
     loop {
         line.clear();
-        match reader.read_line(&mut line) {
+        match (&mut reader).take(512 * 1024 + 1).read_line(&mut line) {
             Ok(0) => return,
             Ok(_) => {
                 if line.len() > 512 * 1024 {

@@ -1,4 +1,4 @@
-use super::runner::{git_output, project_root};
+use super::runner::{git_output, project_root, require_repository_root};
 
 fn valid_commit_id(commit: &str) -> bool {
     (7..=64).contains(&commit.len()) && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -27,6 +27,7 @@ pub(super) fn commit_action(project: &str, action: &str, commit: &str) -> Result
         _ => return Err("unsupported commit action".into()),
     };
     let root = project_root(project)?;
+    require_repository_root(&root, verb)?;
     let output = git_output(&root, &[verb, commit])?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -37,6 +38,7 @@ pub(super) fn commit_action(project: &str, action: &str, commit: &str) -> Result
 
 pub(super) fn reset_to(project: &str, commit: &str, mode: &str) -> Result<(), String> {
     let root = project_root(project)?;
+    require_repository_root(&root, "reset")?;
     let args = reset_args(commit, mode)?;
     let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
     let output = git_output(&root, &refs)?;
@@ -50,6 +52,40 @@ pub(super) fn reset_to(project: &str, commit: &str, mode: &str) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_project_cannot_reset_the_parent_repository() {
+        use std::fs;
+        use std::process::Command;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let repo = std::env::temp_dir().join(format!(
+            "relaycat-git-nested-reset-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(repo.join("project")).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(repo.join("outside.txt"), "not lost").unwrap();
+
+        let error =
+            reset_to(repo.join("project").to_str().unwrap(), "0123456", "hard").unwrap_err();
+        assert!(error.contains("whole repository"));
+        assert_eq!(
+            fs::read_to_string(repo.join("outside.txt")).unwrap(),
+            "not lost"
+        );
+        fs::remove_dir_all(&repo).unwrap();
+    }
 
     #[test]
     fn reset_accepts_only_known_modes_and_commit_ids() {

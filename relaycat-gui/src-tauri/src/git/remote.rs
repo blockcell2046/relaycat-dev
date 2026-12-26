@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use super::runner::{git_output_with_timeout, project_root};
+use super::runner::{git_output_with_timeout, project_root, require_repository_root};
 
 fn remote_args(operation: &str, force_with_lease: bool) -> Result<Vec<&'static str>, String> {
     match (operation, force_with_lease) {
@@ -19,6 +19,9 @@ pub(super) fn run_remote_operation(
 ) -> Result<String, String> {
     let root = project_root(project)?;
     let args = remote_args(operation, force_with_lease)?;
+    if operation == "pull" {
+        require_repository_root(&root, "pull")?;
+    }
     let output = git_output_with_timeout(&root, &args, Duration::from_secs(15 * 60))?;
     if output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);

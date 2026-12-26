@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::runner::{git_output, project_root};
+use super::runner::{git_output, project_root, require_repository_root};
 
 /// Distinguishes message files created in the same clock tick, since the
 /// nanosecond clock is not fine-grained enough to keep concurrent commits
@@ -32,7 +32,13 @@ pub(super) fn create_commit(project: &str, message: &str, amend: bool) -> Result
     .map_err(|e| e.to_string())?;
     let project_prefix = root.strip_prefix(&repo_root).map_err(|e| e.to_string())?;
     if !project_prefix.as_os_str().is_empty() {
-        let staged = git_output(&repo_root, &["diff", "--cached", "--name-only", "-z"])?;
+        if amend {
+            require_repository_root(&root, "amend")?;
+        }
+        let staged = git_output(
+            &repo_root,
+            &["diff", "--cached", "--no-renames", "--name-only", "-z"],
+        )?;
         if !staged.status.success() {
             return Err(String::from_utf8_lossy(&staged.stderr).trim().to_string());
         }
@@ -204,6 +210,36 @@ mod tests {
     }
 
     #[test]
+    fn refuses_to_commit_a_rename_from_outside_the_project() {
+        let repo = temp_repo();
+        let project = repo.join("project");
+        fs::create_dir(&project).unwrap();
+        fs::write(repo.join("outside.txt"), "outside").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "outside.txt"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        create_commit(repo.to_str().unwrap(), "initial", false).unwrap();
+        fs::rename(repo.join("outside.txt"), project.join("inside.txt")).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "outside.txt", "project/inside.txt"])
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let error = create_commit(project.to_str().unwrap(), "scoped", false).unwrap_err();
+        assert!(error.contains("outside the session project"));
+        fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
     fn amends_without_a_message_by_reusing_the_previous_one() {
         let repo = temp_repo();
         fs::write(repo.join("file.txt"), "hello").unwrap();
@@ -228,7 +264,10 @@ mod tests {
             .output()
             .unwrap();
         fs::remove_dir_all(&repo).unwrap();
-        assert_eq!(String::from_utf8_lossy(&subject.stdout).trim(), "first message");
+        assert_eq!(
+            String::from_utf8_lossy(&subject.stdout).trim(),
+            "first message"
+        );
     }
 
     #[test]

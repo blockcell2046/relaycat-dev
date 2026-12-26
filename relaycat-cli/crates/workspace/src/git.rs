@@ -375,7 +375,7 @@ impl GitService {
     }
     fn reject_staged_paths_outside_project(&self)->Result<(),WorkspaceServiceError>{
         let repository_root=self.repository_root()?;
-        let output=self.output(&["-c","core.quotepath=off","diff","--cached","--name-only","-z"])?;
+        let output=self.output(&["-c","core.quotepath=off","diff","--cached","--no-renames","--name-only","-z"])?;
         self.success(&output)?;
         for raw in output.stdout.split(|byte|*byte==0).filter(|path|!path.is_empty()){
             let path=String::from_utf8_lossy(raw);
@@ -908,6 +908,26 @@ mod tests {
             "outside staged again\n"
         );
         let _ = fs::remove_dir_all(repo);
+    }
+
+    #[test]
+    fn nested_project_rejects_rename_from_outside_when_committing() {
+        let repo = temp_repo("cross-boundary-rename");
+        let project = repo.join("project");
+        fs::create_dir(&project).unwrap();
+        fs::write(repo.join("outside.txt"), "outside").unwrap();
+        commit_all(&repo, "initial");
+        fs::rename(repo.join("outside.txt"), project.join("inside.txt")).unwrap();
+        assert!(
+            git(&repo, &["add", "outside.txt", "project/inside.txt"])
+                .status
+                .success()
+        );
+
+        let service = GitService::new(ProjectRoot::open(&project).unwrap());
+        let error = service.commit("scoped", false).unwrap_err();
+        assert!(error.to_string().contains("outside this project"));
+        let _ = fs::remove_dir_all(&repo);
     }
 
     #[test]

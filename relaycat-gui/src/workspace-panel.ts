@@ -40,6 +40,7 @@ import {
   formatWorkspaceModifiedTime,
   isGitNotInstalledError,
   isMarkdownPreviewPath,
+  isCurrentPreviewRequest,
   previewLanguage,
   previewCollapseFor,
   projectBasename,
@@ -1415,6 +1416,9 @@ export function createWorkspacePanel(
     }
     const activeProject = project;
     const revision = projectRevision;
+    const requestToken = ++previewRequestToken;
+    const request = { token: requestToken, project: activeProject, revision, mode: "git" };
+    const current = () => ({ token: previewRequestToken, project, revision: projectRevision, mode });
     if (!restore) showPreviewLoading(change.path);
     try {
       const preview = await invoke<FilePreview>("git_workspace_diff", {
@@ -1422,7 +1426,7 @@ export function createWorkspacePanel(
         relativePath: change.path,
         staged: change.staged,
       });
-      if (project !== activeProject || projectRevision !== revision) return;
+      if (!isCurrentPreviewRequest(request, current())) return;
       renderPreview(change.path, preview, true);
       previewActions.innerHTML = "";
       // Seeing the diff is often the start of a question about the whole file
@@ -1496,7 +1500,7 @@ export function createWorkspacePanel(
         });
       }
     } catch (error) {
-      if (project !== activeProject || projectRevision !== revision) return;
+      if (!isCurrentPreviewRequest(request, current())) return;
       previewCode.textContent = t("workspace_load_failed", String(error));
     }
   }
@@ -2138,6 +2142,9 @@ export function createWorkspacePanel(
     if (!project) return;
     const activeProject = project;
     const revision = projectRevision;
+    const requestToken = ++previewRequestToken;
+    const request = { token: requestToken, project: activeProject, revision, mode: "history" };
+    const current = () => ({ token: previewRequestToken, project, revision: projectRevision, mode });
     const title = t("workspace_commit_diff", commit.short_hash);
     previewRestore.history = () => previewCommit(commit, true);
     if (!restore) showPreviewLoading(title);
@@ -2146,10 +2153,10 @@ export function createWorkspacePanel(
         project: activeProject,
         commit: commit.hash,
       });
-      if (project !== activeProject || projectRevision !== revision) return;
+      if (!isCurrentPreviewRequest(request, current())) return;
       renderPreview(title, preview, true);
     } catch (error) {
-      if (project !== activeProject || projectRevision !== revision) return;
+      if (!isCurrentPreviewRequest(request, current())) return;
       previewCode.textContent = t("workspace_load_failed", String(error));
     }
   }
@@ -2166,9 +2173,9 @@ export function createWorkspacePanel(
   function resetConfirmMessage(mode: "soft" | "mixed" | "hard", hash: string): string {
     if (mode === "soft") return t("workspace_reset_soft_confirm", hash);
     if (mode === "mixed") {
-      return t("workspace_reset_mixed_confirm", hash, String(lastGitSections.staged.length));
+      return t("workspace_reset_mixed_confirm", hash);
     }
-    return t("workspace_reset_hard_confirm", hash, String(lastGitSections.unstaged.length));
+    return t("workspace_reset_hard_confirm", hash);
   }
 
   function openCommitMenu(commit: GitCommit, x: number, y: number) {

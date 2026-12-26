@@ -30,6 +30,21 @@ export function uniqueWorkspaceEntries<T extends Pick<WorkspaceEntry, "relative_
   });
 }
 
+export interface PreviewRequestIdentity {
+  token: number;
+  project: string | null;
+  revision: number;
+  mode: string;
+}
+
+export function isCurrentPreviewRequest(
+  request: PreviewRequestIdentity,
+  current: PreviewRequestIdentity,
+): boolean {
+  return request.token === current.token && request.project === current.project &&
+    request.revision === current.revision && request.mode === current.mode;
+}
+
 export interface FilePreview {
   kind: "text" | "image" | "archive" | "database" | "binary" | "too_large";
   content: string;
