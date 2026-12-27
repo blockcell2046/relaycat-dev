@@ -1189,12 +1189,10 @@ async fn relay_socket_frames(
                         reason
                     ),
                 );
-                let _ = socket
-                    .send(Message::Close(Some(CloseFrame {
-                        code: EVICTION_CLOSE_CODE,
-                        reason: reason.into(),
-                    })))
-                    .await;
+                let _ = tokio::time::timeout(WEBSOCKET_SEND_TIMEOUT, socket.send(Message::Close(Some(CloseFrame {
+                    code: EVICTION_CLOSE_CODE,
+                    reason: reason.into(),
+                })))).await;
                 break;
             }
             _ = heartbeat.tick() => {
@@ -1207,7 +1205,7 @@ async fn relay_socket_frames(
                     .await;
                     break;
                 }
-                if tokio::time::timeout(WEBSOCKET_SEND_TIMEOUT, socket.send(Message::Ping(Vec::new().into()))).await.is_err() {
+                if !matches!(tokio::time::timeout(WEBSOCKET_SEND_TIMEOUT, socket.send(Message::Ping(Vec::new().into()))).await, Ok(Ok(()))) {
                     break;
                 }
             }
@@ -1265,7 +1263,7 @@ async fn relay_socket_frames(
                             break;
                         }
                         if !rate_limiter.allow(bytes.len()) {
-                            let _ = send_error(
+                            send_error_and_close(
                                 &mut socket,
                                 RelayErrorCode::RateLimited,
                                 "inbound rate limit exceeded",
@@ -1285,7 +1283,9 @@ async fn relay_socket_frames(
                         if let Ok(frame) = decode_frame(&bytes) {
                             match frame {
                                 OuterFrame::Ping => {
-                                    let _ = send_frame(&mut socket, &OuterFrame::Pong).await;
+                                    if send_frame(&mut socket, &OuterFrame::Pong).await.is_err() {
+                                        break;
+                                    }
                                 }
                                 OuterFrame::Pong => {}
                                 OuterFrame::Data { .. } | OuterFrame::Ack { .. } => {
@@ -1321,7 +1321,7 @@ async fn relay_socket_frames(
                         if !binary_frame_within_limit(text.len(), limits.max_binary_frame_bytes)
                             || !rate_limiter.allow(text.len())
                         {
-                            let _ = send_error(
+                            send_error_and_close(
                                 &mut socket,
                                 RelayErrorCode::RateLimited,
                                 "inbound rate limit exceeded",
@@ -1343,7 +1343,7 @@ async fn relay_socket_frames(
                         last_client_seen = Instant::now();
                         // Charge ping/pong floods against the same budget.
                         if !rate_limiter.allow(payload.len()) {
-                            let _ = send_error(
+                            send_error_and_close(
                                 &mut socket,
                                 RelayErrorCode::RateLimited,
                                 "inbound rate limit exceeded",
@@ -1557,10 +1557,31 @@ fn encode_outbound_frame(frame: &OuterFrame) -> anyhow::Result<Vec<u8>> {
 
 async fn send_frame(socket: &mut WebSocket, frame: &OuterFrame) -> anyhow::Result<()> {
     let bytes = encode_outbound_frame(frame)?;
-    tokio::time::timeout(WEBSOCKET_SEND_TIMEOUT, socket.send(Message::Binary(bytes.into())))
-        .await
-        .context("websocket send timed out")??;
+    tokio::time::timeout(
+        WEBSOCKET_SEND_TIMEOUT,
+        socket.send(Message::Binary(bytes.into())),
+    )
+    .await
+    .context("websocket send timed out")??;
     Ok(())
+}
+
+async fn send_error_and_close(socket: &mut WebSocket, code: RelayErrorCode, message: &str) {
+    if send_error(socket, code, message).await.is_ok() {
+        if matches!(
+            tokio::time::timeout(WEBSOCKET_SEND_TIMEOUT, socket.send(Message::Close(None))).await,
+            Ok(Ok(()))
+        ) {
+            let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                while let Some(Ok(message)) = socket.next().await {
+                    if matches!(message, Message::Close(_)) {
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
+    }
 }
 
 fn join_error_code(error: &HubError) -> RelayErrorCode {

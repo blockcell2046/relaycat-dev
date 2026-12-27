@@ -299,11 +299,12 @@ impl Hub {
                     // close and auto-reconnect, which can create a reconnect
                     // storm with the CLI transport. The old transport is already
                     // displaced, so a failed notice only leaves it to time out.
-                    if let Err(err) = old_cli
-                        .outbound
-                        .try_send(QueuedFrame::control(OuterFrame::PeerLeft {
-                            role: Role::Cli,
-                        }))
+                    if let Err(err) =
+                        old_cli
+                            .outbound
+                            .try_send(QueuedFrame::control(OuterFrame::PeerLeft {
+                                role: Role::Cli,
+                            }))
                     {
                         log_control_send_failure(&request.room_id, "PeerLeft", "old cli", &err);
                     }
@@ -353,12 +354,15 @@ impl Hub {
             // PeerJoined desyncs per-connection salts / key epochs, so a peer
             // whose queue cannot accept it is evicted instead of silently left
             // stale; its websocket task terminates and it reconnects cleanly.
-            if let Err(err) = peer.outbound.try_send(QueuedFrame::control(OuterFrame::PeerJoined {
-                role: request.role,
-                device_pubkey: request.device_pubkey,
-                pairing_token_proof: request.pairing_token_proof,
-                connection_salt: request.connection_salt,
-            })) {
+            if let Err(err) = peer
+                .outbound
+                .try_send(QueuedFrame::control(OuterFrame::PeerJoined {
+                    role: request.role,
+                    device_pubkey: request.device_pubkey,
+                    pairing_token_proof: request.pairing_token_proof,
+                    connection_salt: request.connection_salt,
+                }))
+            {
                 log_control_send_failure(&request.room_id, "PeerJoined", "present peer", &err);
                 self.record_slow_consumer_eviction(
                     &request.room_id,
@@ -368,12 +372,17 @@ impl Hub {
                 );
                 signal_close(&peer, CloseSignal::SlowConsumer);
                 room.leave_active(peer_role, peer.conn_id);
-                if let Some(newcomer) = room.peer_for(peer_role) {
-                    let _ = newcomer
+                if let Some(newcomer) = room.peer_for(peer_role).cloned() {
+                    if newcomer
                         .outbound
                         .try_send(QueuedFrame::control(OuterFrame::PeerLeft {
                             role: peer_role,
-                        }));
+                        }))
+                        .is_err()
+                    {
+                        signal_close(&newcomer, CloseSignal::SlowConsumer);
+                        room.leave_active(request.role, newcomer.conn_id);
+                    }
                 }
                 return Ok(app_evicted);
             }
@@ -382,20 +391,29 @@ impl Hub {
             // per-connection salt to derive matching session keys; without this
             // the second joiner would never see the first joiner's salt and the
             // two ends would derive different keys.
-            if let Err(err) = request.outbound.try_send(QueuedFrame::control(OuterFrame::PeerJoined {
-                role: peer_role,
-                device_pubkey: peer.device_pubkey,
-                pairing_token_proof: peer.pairing_token_proof,
-                connection_salt: peer.connection_salt,
-            })) {
+            if let Err(err) =
+                request
+                    .outbound
+                    .try_send(QueuedFrame::control(OuterFrame::PeerJoined {
+                        role: peer_role,
+                        device_pubkey: peer.device_pubkey,
+                        pairing_token_proof: peer.pairing_token_proof,
+                        connection_salt: peer.connection_salt,
+                    }))
+            {
                 log_control_send_failure(&request.room_id, "PeerJoined", "newcomer", &err);
                 room.leave_active(request.role, request.conn_id);
-                if let Some(survivor) = room.peer_for(request.role) {
-                    let _ = survivor
+                if let Some(survivor) = room.peer_for(request.role).cloned() {
+                    if survivor
                         .outbound
                         .try_send(QueuedFrame::control(OuterFrame::PeerLeft {
                             role: request.role,
-                        }));
+                        }))
+                        .is_err()
+                    {
+                        signal_close(&survivor, CloseSignal::SlowConsumer);
+                        room.leave_active(peer_role, survivor.conn_id);
+                    }
                 }
                 return Err(HubError::JoinNotificationFailed);
             }
@@ -433,7 +451,7 @@ impl Hub {
                     .outbound_queue_high_water
                     .fetch_max(queue_used, Ordering::Relaxed);
                 let close_signal = peer.close_signal.clone();
-                let frame_bytes = frame_payload_bytes(&frame);
+                let frame_bytes = queued_frame_bytes(&frame);
                 let failed_send = if frame_bytes == 0 {
                     peer.outbound
                         .try_send(QueuedFrame::control(frame))
@@ -447,7 +465,7 @@ impl Hub {
                             let queued_bytes = match &err {
                                 mpsc::error::TrySendError::Full(queued)
                                 | mpsc::error::TrySendError::Closed(queued) => {
-                                    frame_payload_bytes(&queued.frame)
+                                    queued_frame_bytes(&queued.frame)
                                 }
                             };
                             (peer.conn_id, control_send_reason(&err), queued_bytes)
@@ -473,12 +491,15 @@ impl Hub {
                     // subsequent `leave` from the evicted peer's own task can no
                     // longer deliver this notice because its slot is already
                     // cleared here, so it must be sent now.
-                    if let Some(survivor) = room.peer_for(to_role) {
-                        let _ = survivor
+                    if let Some(survivor) = room.peer_for(to_role).cloned() {
+                        if survivor
                             .outbound
-                            .try_send(QueuedFrame::control(OuterFrame::PeerLeft {
-                                role: to_role,
-                            }));
+                            .try_send(QueuedFrame::control(OuterFrame::PeerLeft { role: to_role }))
+                            .is_err()
+                        {
+                            signal_close(&survivor, CloseSignal::SlowConsumer);
+                            room.leave_active(from_role, survivor.conn_id);
+                        }
                     }
                     eprintln!(
                         "WARN relaycat: relay forward evicted peer room={room_id} from={from_role:?} to={to_role:?} reason={reason} discarded_frame_bytes={frame_bytes} queue_high_water={}",
@@ -510,40 +531,40 @@ impl Hub {
         if let Some(mut room) = self.rooms.get_mut(room_id)
             && room.matches(role, conn_id)
         {
-                let peer = (role == Role::Cli)
-                    .then(|| room.peer_for(role).cloned())
-                    .flatten();
-                room.leave_active(role, conn_id);
-                if let Some(peer) = peer {
-                    // A lost PeerLeft leaves the app waiting on a dead CLI; a
-                    // peer whose queue cannot accept it is evicted so its
-                    // websocket task terminates and it reconnects cleanly.
-                    if let Err(err) = peer
-                        .outbound
-                        .try_send(QueuedFrame::control(OuterFrame::PeerLeft { role }))
-                    {
-                        log_control_send_failure(room_id, "PeerLeft", "surviving peer", &err);
-                        let survivor_role = match role {
+            let peer = (role == Role::Cli)
+                .then(|| room.peer_for(role).cloned())
+                .flatten();
+            room.leave_active(role, conn_id);
+            if let Some(peer) = peer {
+                // A lost PeerLeft leaves the app waiting on a dead CLI; a
+                // peer whose queue cannot accept it is evicted so its
+                // websocket task terminates and it reconnects cleanly.
+                if let Err(err) = peer
+                    .outbound
+                    .try_send(QueuedFrame::control(OuterFrame::PeerLeft { role }))
+                {
+                    log_control_send_failure(room_id, "PeerLeft", "surviving peer", &err);
+                    let survivor_role = match role {
+                        Role::Cli => Role::App,
+                        Role::App => Role::Cli,
+                    };
+                    self.record_slow_consumer_eviction(
+                        room_id,
+                        survivor_role,
+                        0,
+                        control_send_reason(&err),
+                    );
+                    signal_close(&peer, CloseSignal::SlowConsumer);
+                    room.leave_active(
+                        match role {
                             Role::Cli => Role::App,
                             Role::App => Role::Cli,
-                        };
-                        self.record_slow_consumer_eviction(
-                            room_id,
-                            survivor_role,
-                            0,
-                            control_send_reason(&err),
-                        );
-                        signal_close(&peer, CloseSignal::SlowConsumer);
-                        room.leave_active(
-                            match role {
-                                Role::Cli => Role::App,
-                                Role::App => Role::Cli,
-                            },
-                            peer.conn_id,
-                        );
-                    }
+                        },
+                        peer.conn_id,
+                    );
                 }
             }
+        }
 
         // Use remove_if rather than a separate remove(): between releasing the
         // get_mut() lock above and calling remove(), a new peer could have
@@ -647,7 +668,11 @@ impl Hub {
         let expired_keys: Vec<String> = self
             .rooms
             .iter()
-            .filter(|room| now.duration_since(room.last_active_at) > ttl)
+            .filter(|room| {
+                room.cli.is_none()
+                    && room.app.is_none()
+                    && now.duration_since(room.last_active_at) > ttl
+            })
             .map(|room| room.key().clone())
             .collect();
 
@@ -657,7 +682,9 @@ impl Hub {
             // joined or forwarded a frame) between the iter() above and now.
             // remove_if only removes if the predicate holds at removal time.
             if let Some((_, room)) = self.rooms.remove_if(&room_id, |_, room| {
-                now.duration_since(room.last_active_at) > ttl
+                room.cli.is_none()
+                    && room.app.is_none()
+                    && now.duration_since(room.last_active_at) > ttl
             }) {
                 room.notify_all(OuterFrame::Error {
                     message: "room expired".to_string(),
@@ -755,9 +782,7 @@ impl HubRoom {
 
     fn notify_all(&self, frame: OuterFrame) {
         if let Some(peer) = &self.cli {
-            let _ = peer
-                .outbound
-                .try_send(QueuedFrame::control(frame.clone()));
+            let _ = peer.outbound.try_send(QueuedFrame::control(frame.clone()));
         }
         if let Some(peer) = &self.app {
             let _ = peer.outbound.try_send(QueuedFrame::control(frame));
@@ -788,9 +813,19 @@ fn control_send_reason(err: &mpsc::error::TrySendError<QueuedFrame>) -> &'static
     }
 }
 
-fn frame_payload_bytes(frame: &OuterFrame) -> usize {
+// Reserve payload storage plus fixed frame/queue overhead; ACKs also carry
+// attacker-controlled room IDs and must not bypass the aggregate budget.
+fn queued_frame_bytes(frame: &OuterFrame) -> usize {
     match frame {
-        OuterFrame::Data { ciphertext, .. } => ciphertext.len(),
+        OuterFrame::Data {
+            room_id,
+            ciphertext,
+            ..
+        } => room_id
+            .len()
+            .saturating_add(ciphertext.len())
+            .saturating_add(128),
+        OuterFrame::Ack { room_id, .. } => room_id.len().saturating_add(128),
         _ => 0,
     }
 }

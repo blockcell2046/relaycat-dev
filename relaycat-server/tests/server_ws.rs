@@ -850,16 +850,21 @@ async fn websocket_replies_to_protocol_ping_with_pong() {
         .await
         .expect("send ping");
 
-    let message = socket
-        .next()
-        .await
-        .expect("pong message")
-        .expect("pong websocket message");
-    let Message::Binary(bytes) = message else {
-        panic!("expected binary Pong, got {message:?}");
-    };
-
-    assert_eq!(decode_frame(&bytes).expect("decode pong"), OuterFrame::Pong);
+    let pong = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let message = socket
+                .next()
+                .await
+                .expect("pong message")
+                .expect("pong websocket message");
+            if let Message::Binary(bytes) = message {
+                break decode_frame(&bytes).expect("decode pong");
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for protocol pong");
+    assert_eq!(pong, OuterFrame::Pong);
 
     server.abort();
 }
@@ -909,7 +914,9 @@ async fn websocket_rejects_inbound_message_rate_burst_with_error() {
 
     let ping = Message::Binary(encode_frame(&OuterFrame::Ping).expect("encode ping").into());
     for _ in 0..150 {
-        socket.send(ping.clone()).await.expect("send ping burst");
+        if socket.send(ping.clone()).await.is_err() {
+            break;
+        }
     }
 
     let mut saw_error = false;
