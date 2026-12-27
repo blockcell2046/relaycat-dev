@@ -43,6 +43,7 @@ relaycat-protocol = { path = "../../relaycat-protocol" }
 relaycat-workspace = { path = "../../relaycat-cli/crates/workspace" }
 semver = "1"
 url = "2"
+vt100 = "0.16"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

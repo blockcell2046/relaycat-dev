@@ -88,7 +88,16 @@ pub enum GuiWorkspaceTerminalCommand {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GuiWorkspaceTerminalEvent {
     Ready,
-    Started { shell_id: String },
+    Started {
+        shell_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    Resized {
+        shell_id: String,
+        cols: u16,
+        rows: u16,
+    },
     Output {
         shell_id: String,
         #[serde(with = "base64_bytes")]
@@ -173,6 +182,12 @@ impl GuiRelayState {
 
 /// Latest relay state for one GUI tab. Revisions are monotonically increasing
 /// within the relay child so the GUI can discard delayed/replayed messages.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct GuiRemoteGrid {
+    pub cols: u16,
+    pub rows: u16,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct GuiRelayStateSnapshot {
     pub revision: u64,
@@ -183,6 +198,8 @@ pub struct GuiRelayStateSnapshot {
     pub retryable: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_grid: Option<GuiRemoteGrid>,
 }
 
 impl GuiRelayStateSnapshot {
@@ -205,6 +222,7 @@ impl GuiRelayStateSnapshot {
             code: Some(code),
             retryable: Some(retryable),
             message: Some(message),
+            remote_grid: None,
         }
     }
 
@@ -215,6 +233,7 @@ impl GuiRelayStateSnapshot {
             code: None,
             retryable: None,
             message: None,
+            remote_grid: None,
         }
     }
 }
@@ -244,6 +263,7 @@ pub fn decode_gui_relay_state_line(line: &str) -> serde_json::Result<GuiRelaySta
 
 static GUI_RELAY_STATE_SENDER: OnceLock<Sender<GuiRelayStateSnapshot>> = OnceLock::new();
 static GUI_RELAY_STATE_REVISION: AtomicU64 = AtomicU64::new(0);
+static GUI_RELAY_STATE_CURRENT: Mutex<Option<GuiRelayStateSnapshot>> = Mutex::new(None);
 static GUI_WORKSPACE_TERMINAL_EVENT_SENDER: OnceLock<SyncSender<GuiWorkspaceTerminalEvent>> =
     OnceLock::new();
 static GUI_WORKSPACE_TERMINAL_COMMAND_RECEIVER: OnceLock<
@@ -288,35 +308,49 @@ pub fn init_gui_relay_state_reporter() {
     std::thread::spawn(move || gui_relay_state_writer_loop(address, token, receiver));
 }
 
-pub fn publish_gui_relay_state(state: GuiRelayState) {
+fn publish_gui_relay_snapshot(mut snapshot: GuiRelayStateSnapshot, new_grid: Option<GuiRemoteGrid>) {
     init_gui_relay_state_reporter();
     let Some(sender) = GUI_RELAY_STATE_SENDER.get() else {
         return;
     };
-    let revision = GUI_RELAY_STATE_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
-    let snapshot = match state {
-        GuiRelayState::Wait => GuiRelayStateSnapshot::wait(revision),
-        GuiRelayState::Syncing => GuiRelayStateSnapshot::syncing(revision),
-        GuiRelayState::Paired => GuiRelayStateSnapshot::paired(revision),
-        GuiRelayState::Error => return,
+    let Ok(mut current) = GUI_RELAY_STATE_CURRENT.lock() else {
+        return;
     };
+    snapshot.revision = GUI_RELAY_STATE_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
+    snapshot.remote_grid =
+        new_grid.or_else(|| current.as_ref().and_then(|previous| previous.remote_grid));
+    *current = Some(snapshot.clone());
     let _ = sender.send(snapshot);
 }
 
+pub fn publish_gui_relay_state(state: GuiRelayState) {
+    let snapshot = match state {
+        GuiRelayState::Wait => GuiRelayStateSnapshot::wait(0),
+        GuiRelayState::Syncing => GuiRelayStateSnapshot::syncing(0),
+        GuiRelayState::Paired => GuiRelayStateSnapshot::paired(0),
+        GuiRelayState::Error => return,
+    };
+    publish_gui_relay_snapshot(snapshot, None);
+}
+
 pub fn publish_gui_relay_error(code: String, retryable: bool, message: String) {
+    publish_gui_relay_snapshot(GuiRelayStateSnapshot::error(
+        0,
+        if code.is_empty() { "unknown".into() } else { code },
+        retryable,
+        message,
+    ), None);
+}
+
+pub fn publish_gui_remote_grid(cols: u16, rows: u16) {
     init_gui_relay_state_reporter();
-    let Some(sender) = GUI_RELAY_STATE_SENDER.get() else {
-        return;
-    };
-    let revision = GUI_RELAY_STATE_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
-    let code = if code.is_empty() {
-        "unknown".to_string()
-    } else {
-        code
-    };
-    let _ = sender.send(GuiRelayStateSnapshot::error(
-        revision, code, retryable, message,
-    ));
+    let Some(sender) = GUI_RELAY_STATE_SENDER.get() else { return };
+    let Ok(mut current) = GUI_RELAY_STATE_CURRENT.lock() else { return };
+    let mut snapshot = current.clone().unwrap_or_else(|| GuiRelayStateSnapshot::wait(0));
+    snapshot.revision = GUI_RELAY_STATE_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
+    snapshot.remote_grid = Some(GuiRemoteGrid { cols, rows });
+    *current = Some(snapshot.clone());
+    let _ = sender.send(snapshot);
 }
 
 /// Start the authenticated duplex workspace-terminal bridge supplied by the
@@ -359,7 +393,9 @@ pub fn publish_gui_workspace_terminal_event(event: GuiWorkspaceTerminalEvent) {
     let Some(sender) = GUI_WORKSPACE_TERMINAL_EVENT_SENDER.get() else {
         return;
     };
-    let _ = sender.try_send(event);
+    // Backpressure the producer instead of dropping a terminal byte chunk or
+    // a resize event: either loss corrupts the GUI's reconstructed screen.
+    let _ = sender.send(event);
 }
 
 pub fn try_recv_gui_workspace_terminal_command() -> Option<GuiWorkspaceTerminalCommand> {
@@ -705,6 +741,15 @@ mod tests {
         assert!(line.ends_with('\n'));
         assert_eq!(decoded.token, "secret-token");
         assert_eq!(decoded.snapshot, snapshot);
+    }
+
+    #[test]
+    fn relay_state_envelope_carries_remote_grid_without_resetting_pairing_state() {
+        let mut snapshot = GuiRelayStateSnapshot::paired(8);
+        snapshot.remote_grid = Some(GuiRemoteGrid { cols: 1200, rows: 24 });
+        let line = encode_gui_relay_state_line("token", &snapshot).unwrap();
+        assert_eq!(decode_gui_relay_state_line(&line).unwrap().snapshot, snapshot);
+        assert_eq!(snapshot.state, GuiRelayState::Paired);
     }
 
     #[test]
