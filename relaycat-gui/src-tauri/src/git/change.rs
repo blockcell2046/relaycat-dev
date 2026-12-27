@@ -74,7 +74,21 @@ pub(super) fn discard_paths(project: &str, paths: &[String]) -> Result<(), Strin
             continue;
         }
         let target = root.join(value);
-        if !target.exists() {
+        let metadata = match std::fs::symlink_metadata(&target) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        if metadata.file_type().is_symlink() {
+            let parent = target
+                .parent()
+                .ok_or("invalid repository path")?
+                .canonicalize()
+                .map_err(|e| e.to_string())?;
+            if !parent.starts_with(&root) {
+                return Err("path escapes project root".into());
+            }
+            std::fs::remove_file(target).map_err(|e| e.to_string())?;
             continue;
         }
         let canonical = target.canonicalize().map_err(|e| e.to_string())?;
@@ -157,6 +171,31 @@ mod tests {
             .status()
             .unwrap();
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discarding_an_untracked_symlink_preserves_its_target() {
+        use std::os::unix::fs::symlink;
+        let repo = temp_repo();
+        let target = repo.join("keep");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("important.txt"), "keep me").unwrap();
+        symlink(&target, repo.join("link")).unwrap();
+        symlink("missing", repo.join("broken-link")).unwrap();
+
+        discard_paths(
+            repo.to_str().unwrap(),
+            &["link".into(), "broken-link".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(target.join("important.txt")).unwrap(),
+            "keep me"
+        );
+        assert!(fs::symlink_metadata(repo.join("link")).is_err());
+        assert!(fs::symlink_metadata(repo.join("broken-link")).is_err());
+        fs::remove_dir_all(&repo).unwrap();
     }
 
     #[test]

@@ -7,6 +7,7 @@
 
 mod git;
 mod manager;
+mod pairing_index;
 mod relay;
 mod workspace;
 
@@ -389,7 +390,9 @@ fn version_probe_command(program: &str) -> Command {
             resolved
                 .extension()
                 .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
+                })
         });
         let mut cmd = match batch_shim {
             Some(resolved) => {
@@ -520,10 +523,26 @@ fn get_config() -> Result<ConfigDto, String> {
     Ok(to_dto(&load_config()?))
 }
 
+fn validate_custom_tools(config: &Config) -> Result<(), String> {
+    let mut names = std::collections::HashSet::new();
+    for tool in &config.tools {
+        if is_builtin(&tool.name) || !names.insert(&tool.name) {
+            return Err(format!("duplicate or reserved tool name: {}", tool.name));
+        }
+        SessionKind::new(tool.name.clone()).map_err(|error| error.to_string())?;
+        if tool.cmd.trim().is_empty() {
+            return Err(format!("tool {} has no command", tool.name));
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn save_config(config: ConfigDto) -> Result<(), String> {
     let path = config::config_file_path().map_err(|e| e.to_string())?;
-    from_dto(config).save(&path).map_err(|e| e.to_string())
+    let config = from_dto(config);
+    validate_custom_tools(&config)?;
+    config.save(&path).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -553,6 +572,7 @@ fn list_recents() -> Result<Vec<RecentDto>, String> {
 fn forget_recent(id: String) -> Result<(), String> {
     let path = recent_store::recent_file_path().map_err(|e| e.to_string())?;
     let mut store = RecentStore::load(&path).map_err(|e| e.to_string())?;
+    pairing_index::preserve_recents(&store)?;
     store.forget(&id).map_err(|e| e.to_string())?;
     store.save(&path).map_err(|e| e.to_string())
 }
@@ -579,22 +599,28 @@ fn list_paired_devices() -> Result<Vec<PairedDeviceDto>, String> {
     let path = recent_store::recent_file_path().map_err(|e| e.to_string())?;
     let store = RecentStore::load(&path).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
-    for r in store.records() {
-        let session_path = pairing_store::session_file_path(&r.project, &r.kind);
-        let stored = pairing_store::load_session(&session_path)
-            .ok()
-            .flatten();
-        if let Some(s) = stored {
-            out.push(PairedDeviceDto {
-                id: r.id.clone(),
-                kind: r.kind.as_str().to_string(),
-                project: r.project.display().to_string(),
-                relay: r.relay.clone(),
-                paired: true,
-                created_at: s.created_at_unix,
-                last_used_at: r.last_used_at,
-                use_count: r.use_count,
-            });
+    for project in pairing_index::known_projects(&store)? {
+        for kind in pairing_index::paired_kinds(&project)? {
+            let session_path = pairing_store::session_file_path(&project, &kind);
+            let stored = pairing_store::load_session(&session_path).ok().flatten();
+            if let Some(session) = stored {
+                let recent = store
+                    .records()
+                    .iter()
+                    .find(|record| record.project == project && record.kind == kind);
+                out.push(PairedDeviceDto {
+                    id: recent
+                        .map(|record| record.id.clone())
+                        .unwrap_or_else(|| format!("{}:{}", project.display(), kind.as_str())),
+                    kind: kind.as_str().to_string(),
+                    project: project.display().to_string(),
+                    relay: session.relay_url,
+                    paired: true,
+                    created_at: session.created_at_unix,
+                    last_used_at: recent.map_or(0, |record| record.last_used_at),
+                    use_count: recent.map_or(0, |record| record.use_count),
+                });
+            }
         }
     }
     Ok(out)
@@ -620,16 +646,50 @@ fn remove_if_exists(path: &Path) -> Result<bool, String> {
 /// (`latest-<kind>.png` and `<kind>-<room>.png`).
 fn remove_pairing_for(project: &Path, kind: &SessionKind) -> Result<(), String> {
     remove_if_exists(&pairing_store::session_file_path(project, kind))?;
+    let data_dir = project.join(pairing_store::RELAYCAT_DIR);
+    let legacy_url = format!("pairing_url_{}.txt", kind.as_str());
+    let scoped_url_prefix = format!("pairing_url_{}_s-", kind.as_str());
+    for entry in data_entries(&data_dir)? {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == legacy_url || (name.starts_with(&scoped_url_prefix) && name.ends_with(".txt")) {
+            remove_if_exists(&entry.path())?;
+        }
+    }
     let qr_dir = pairing_store::pairing_qr_dir(project);
     let latest = format!("latest-{}.png", kind.as_str());
     let prefix = format!("{}-", kind.as_str());
-    if let Ok(entries) = std::fs::read_dir(&qr_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.ends_with(".png") && (name == latest || name.starts_with(&prefix)) {
-                let _ = std::fs::remove_file(entry.path());
-            }
+    for entry in data_entries(&qr_dir)? {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.ends_with(".png") && (name == latest || name.starts_with(&prefix)) {
+            remove_if_exists(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn data_entries(directory: &Path) -> Result<Vec<std::fs::DirEntry>, String> {
+    match std::fs::read_dir(directory) {
+        Ok(entries) => entries
+            .map(|entry| entry.map_err(|error| error.to_string()))
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn remove_orphan_pairing_files(project: &Path) -> Result<(), String> {
+    for entry in data_entries(&project.join(pairing_store::RELAYCAT_DIR))? {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("pairing_url_") && name.ends_with(".txt") {
+            remove_if_exists(&entry.path())?;
+        }
+    }
+    for entry in data_entries(&pairing_store::pairing_qr_dir(project))? {
+        if entry.file_name().to_string_lossy().ends_with(".png") {
+            remove_if_exists(&entry.path())?;
         }
     }
     Ok(())
@@ -663,27 +723,24 @@ fn clear_sensitive_data(opts: ClearOpts) -> Result<ClearReport, String> {
     let path = recent_store::recent_file_path().map_err(|e| e.to_string())?;
     let store = RecentStore::load(&path).map_err(|e| e.to_string())?;
     let mut report = ClearReport::default();
+    let projects = pairing_index::known_projects(&store)?;
 
     if opts.pairings {
-        for r in store.records() {
-            let session_path = pairing_store::session_file_path(&r.project, &r.kind);
-            if session_path.exists() {
-                report.pairings_removed += 1;
+        for project in &projects {
+            for kind in pairing_index::paired_kinds(project)? {
+                let session_path = pairing_store::session_file_path(project, &kind);
+                if session_path.exists() {
+                    report.pairings_removed += 1;
+                }
+                remove_pairing_for(project, &kind)?;
             }
-            remove_pairing_for(&r.project, &r.kind)?;
+            remove_orphan_pairing_files(project)?;
         }
     }
 
     if opts.logs {
-        let mut seen = std::collections::HashSet::new();
-        for r in store.records() {
-            if !seen.insert(r.project.clone()) {
-                continue;
-            }
-            let log_path = r
-                .project
-                .join(pairing_store::RELAYCAT_DIR)
-                .join("cli.log");
+        for project in &projects {
+            let log_path = project.join(pairing_store::RELAYCAT_DIR).join("cli.log");
             if remove_if_exists(&log_path)? {
                 report.logs_removed += 1;
             }
@@ -691,6 +748,9 @@ fn clear_sensitive_data(opts: ClearOpts) -> Result<ClearReport, String> {
     }
 
     if opts.recents {
+        if !opts.pairings || !opts.logs {
+            pairing_index::preserve_recents(&store)?;
+        }
         report.recents_removed = store.records().len() as u32;
         RecentStore::new(Vec::new())
             .save(&path)
@@ -787,6 +847,7 @@ fn create_relay_session(
         &relay_url,
     )?);
     let project_dir = relay::project_dir(project);
+    pairing_index::remember(&project_dir)?;
     let session_kind = SessionKind::new(opts.tool.clone()).map_err(|e| e.to_string())?;
 
     let target = TargetCommand {
@@ -866,7 +927,10 @@ fn record_recent(target: &TargetCommand) {
     let Ok(mut store) = RecentStore::load(&path) else {
         return;
     };
-    if store.upsert_target(target, relaycat_cli::pairing_store::current_unix_timestamp()) {
+    if store.upsert_target(
+        target,
+        relaycat_cli::pairing_store::current_unix_timestamp(),
+    ) {
         let _ = store.save(&path);
     }
 }
@@ -881,12 +945,16 @@ fn attach_workspace_terminal(
     state: State<SessionManager>,
     id: String,
 ) -> Result<WorkspaceTerminalSnapshot, String> {
-    state.workspace_terminal_attach(&id).map_err(|e| e.to_string())
+    state
+        .workspace_terminal_attach(&id)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn detach_workspace_terminal(state: State<SessionManager>, id: String) -> Result<(), String> {
-    state.workspace_terminal_detach(&id).map_err(|e| e.to_string())
+    state
+        .workspace_terminal_detach(&id)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -895,7 +963,9 @@ fn write_workspace_terminal(
     id: String,
     data: Vec<u8>,
 ) -> Result<(), String> {
-    if data.len() > MAX_SESSION_INPUT_BYTES { return Err("workspace terminal input exceeds 2 MiB".into()); }
+    if data.len() > MAX_SESSION_INPUT_BYTES {
+        return Err("workspace terminal input exceeds 2 MiB".into());
+    }
     state
         .workspace_terminal_write(&id, data)
         .map_err(|e| e.to_string())
@@ -915,7 +985,9 @@ fn resize_workspace_terminal(
 
 #[tauri::command]
 fn close_workspace_terminal(state: State<SessionManager>, id: String) -> Result<(), String> {
-    state.workspace_terminal_close(&id).map_err(|e| e.to_string())
+    state
+        .workspace_terminal_close(&id)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1027,14 +1099,28 @@ fn read_file_tail(path: &str, max_bytes: u64) -> Result<String, String> {
 fn read_log_tail(path: String, max_bytes: u64) -> Result<String, String> {
     let candidate = PathBuf::from(&path);
     if candidate.file_name().and_then(|n| n.to_str()) != Some("cli.log")
-        || candidate.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) != Some(relaycat_cli::pairing_store::RELAYCAT_DIR) { return Err("invalid log path".into()); }
-    if std::fs::symlink_metadata(&candidate)
-        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        || candidate
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            != Some(relaycat_cli::pairing_store::RELAYCAT_DIR)
     {
         return Err("invalid log path".into());
     }
-    let parent = candidate.parent().ok_or("invalid log path")?.canonicalize().map_err(|e| e.to_string())?;
-    if parent.file_name().and_then(|n| n.to_str()) != Some(relaycat_cli::pairing_store::RELAYCAT_DIR) { return Err("invalid log path".into()); }
+    if std::fs::symlink_metadata(&candidate).is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        return Err("invalid log path".into());
+    }
+    let parent = candidate
+        .parent()
+        .ok_or("invalid log path")?
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    if parent.file_name().and_then(|n| n.to_str())
+        != Some(relaycat_cli::pairing_store::RELAYCAT_DIR)
+    {
+        return Err("invalid log path".into());
+    }
     read_file_tail(&path, max_bytes)
 }
 
@@ -1053,6 +1139,7 @@ fn redact(input: &str) -> String {
     use std::sync::OnceLock;
     static URL_TAIL: OnceLock<Regex> = OnceLock::new();
     static TOKEN: OnceLock<Regex> = OnceLock::new();
+    static CREDENTIAL: OnceLock<Regex> = OnceLock::new();
     static IPV4: OnceLock<Regex> = OnceLock::new();
 
     let mut out = input.to_string();
@@ -1068,6 +1155,11 @@ fn redact(input: &str) -> String {
 
     let url_tail = URL_TAIL.get_or_init(|| Regex::new(r"([?#])[^\s)\]]+").unwrap());
     out = url_tail.replace_all(&out, "$1[REDACTED]").into_owned();
+
+    let credential = CREDENTIAL.get_or_init(|| Regex::new(
+        r"(?im)(\b(?:authorization\s*:\s*(?:bearer|basic)\s+|(?:api[_-]?key|access[_-]?token|token|secret|password)\s*[:=]\s*))([^\s,;]+)"
+    ).unwrap());
+    out = credential.replace_all(&out, "${1}[REDACTED]").into_owned();
 
     let token = TOKEN.get_or_init(|| Regex::new(r"[A-Za-z0-9_-]{32,}={0,2}").unwrap());
     out = token.replace_all(&out, "[REDACTED]").into_owned();
@@ -1197,20 +1289,19 @@ fn install_crash_logging() {
 /// Restricted to https URLs for official RelayCat pages and the source repo
 /// links referenced from the UI.
 fn is_allowed_external_url(url: &str) -> bool {
-    url.starts_with("https://")
-        && {
-            let host = url
-                .trim_start_matches("https://")
-                .split(['/', '?', '#'])
-                .next()
-                .unwrap_or("");
-            host == "relaycat.cn"
-                || host == "www.relaycat.cn"
-                || host == "cdn.relaycat.cn"
-                || host == "relaycat.app"
-                || host == "www.relaycat.app"
-                || (host == "github.com" && url == "https://github.com/jackyZhang8/relaycat-core")
-        }
+    url.starts_with("https://") && {
+        let host = url
+            .trim_start_matches("https://")
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("");
+        host == "relaycat.cn"
+            || host == "www.relaycat.cn"
+            || host == "cdn.relaycat.cn"
+            || host == "relaycat.app"
+            || host == "www.relaycat.app"
+            || (host == "github.com" && url == "https://github.com/jackyZhang8/relaycat-core")
+    }
 }
 
 #[tauri::command]
@@ -1542,6 +1633,84 @@ pub fn run() {
 }
 
 #[cfg(test)]
+mod pairing_cleanup_tests {
+    use super::{remove_orphan_pairing_files, remove_pairing_for};
+    use relaycat_cli::command::SessionKind;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn revocation_removes_url_and_qr_without_touching_another_kind() {
+        let root = std::env::temp_dir().join(format!(
+            "relaycat-gui-revoke-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data = root.join(".relaycat");
+        let qr = data.join("pairing");
+        fs::create_dir_all(&qr).unwrap();
+        for file in [
+            "session_shell.json",
+            "pairing_url_shell_s-123.txt",
+            "pairing_url_codex_s-456.txt",
+        ] {
+            fs::write(data.join(file), "private data").unwrap();
+        }
+        for file in ["latest-shell.png", "shell-room.png", "latest-codex.png"] {
+            fs::write(qr.join(file), "image").unwrap();
+        }
+        remove_pairing_for(&root, &SessionKind::new("shell").unwrap()).unwrap();
+        assert!(!data.join("session_shell.json").exists());
+        assert!(!data.join("pairing_url_shell_s-123.txt").exists());
+        assert!(!qr.join("latest-shell.png").exists());
+        assert!(!qr.join("shell-room.png").exists());
+        assert!(data.join("pairing_url_codex_s-456.txt").exists());
+        assert!(qr.join("latest-codex.png").exists());
+        remove_orphan_pairing_files(&root).unwrap();
+        assert!(!data.join("pairing_url_codex_s-456.txt").exists());
+        assert!(!qr.join("latest-codex.png").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod config_validation_tests {
+    use super::{Config, CustomTool, validate_custom_tools};
+
+    #[test]
+    fn custom_tools_cannot_shadow_builtins_or_exceed_session_kind_limit() {
+        let mut config = Config::default();
+        config.tools.push(CustomTool {
+            name: "shell".into(),
+            label: None,
+            cmd: "custom".into(),
+            args: Vec::new(),
+        });
+        assert!(validate_custom_tools(&config).is_err());
+        config.tools[0].name = "tool-name-longer-than-thirty-two-characters".into();
+        assert!(validate_custom_tools(&config).is_err());
+    }
+}
+
+#[cfg(test)]
+mod diagnostics_tests {
+    use super::redact;
+
+    #[test]
+    fn report_masks_short_named_credentials_and_authorization_headers() {
+        let report = "API_KEY=shortvalue\nAuthorization: Bearer brief-token\npassword: tiny\n";
+        let redacted = redact(report);
+        assert!(!redacted.contains("shortvalue"));
+        assert!(!redacted.contains("brief-token"));
+        assert!(!redacted.contains("tiny"));
+        assert!(redacted.contains("API_KEY=[REDACTED]"));
+    }
+}
+
+#[cfg(test)]
 mod android_update_tests {
     use super::{android_manifest_endpoints, is_allowed_external_url};
 
@@ -1564,6 +1733,8 @@ mod android_update_tests {
         assert!(!is_allowed_external_url(
             "http://cdn.relaycat.cn/download/relaycat-app.apk"
         ));
-        assert!(!is_allowed_external_url("https://relaycat.cn.evil.example/app"));
+        assert!(!is_allowed_external_url(
+            "https://relaycat.cn.evil.example/app"
+        ));
     }
 }

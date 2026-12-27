@@ -18,14 +18,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use relaycat_cli::gui_bridge::{
     GuiRelayStateEnvelope, GuiRelayStateSnapshot, GuiWorkspaceTerminalCommand,
-    GuiWorkspaceTerminalEvent, GuiWorkspaceTerminalMessage,
-    decode_gui_relay_state_line, decode_gui_workspace_terminal_line,
-    encode_gui_workspace_terminal_line,
+    GuiWorkspaceTerminalEvent, GuiWorkspaceTerminalMessage, decode_gui_relay_state_line,
+    decode_gui_workspace_terminal_line, encode_gui_workspace_terminal_line,
 };
 use relaycat_cli::session::PtySession;
 use serde::Serialize;
@@ -197,7 +196,11 @@ impl WorkspaceTerminalBridge {
             .local_addr()
             .context("failed to read workspace terminal listener address")?
             .to_string();
-        Ok(Self { listener, address, token })
+        Ok(Self {
+            listener,
+            address,
+            token,
+        })
     }
 }
 
@@ -492,13 +495,11 @@ impl SessionManager {
         let relay_state = relay
             .as_ref()
             .map(|_| Arc::new(Mutex::new(Some(GuiRelayStateSnapshot::wait(0)))));
-        let workspace_terminal = relay
-            .as_ref()
-            .map(|relay| {
-                Arc::new(Mutex::new(WorkspaceTerminalState::new(
-                    relay.workspace_terminal_bridge.token.clone(),
-                )))
-            });
+        let workspace_terminal = relay.as_ref().map(|relay| {
+            Arc::new(Mutex::new(WorkspaceTerminalState::new(
+                relay.workspace_terminal_bridge.token.clone(),
+            )))
+        });
         let control_for_reader = control.clone();
         let alive_for_reader = alive.clone();
         let reader_app = app.clone();
@@ -633,10 +634,7 @@ impl SessionManager {
     }
 
     pub fn workspace_terminal_write(&self, id: &str, bytes: Vec<u8>) -> Result<()> {
-        self.send_workspace_terminal_command(
-            id,
-            GuiWorkspaceTerminalCommand::Input { bytes },
-        )
+        self.send_workspace_terminal_command(id, GuiWorkspaceTerminalCommand::Input { bytes })
     }
 
     pub fn workspace_terminal_resize(&self, id: &str, cols: u16, rows: u16) -> Result<()> {
@@ -742,22 +740,26 @@ fn receive_relay_state_connection(
     if configure_relay_state_stream(&stream).is_err() {
         return;
     }
+    let authenticated_in_time = enforce_auth_deadline(&stream);
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
+    let connected_at = Instant::now();
+    let mut authenticated = false;
     while alive.load(Ordering::Acquire) {
-        line.clear();
-        match reader.read_line(&mut line) {
+        if !authenticated && connected_at.elapsed() >= Duration::from_secs(2) {
+            break;
+        }
+        match read_limited_line(&mut reader, &mut line, 64 * 1024) {
             Ok(0) => break,
             Ok(_) => {
-                if line.len() > 64 * 1024 {
-                    break;
-                }
                 let Ok(envelope) = decode_gui_relay_state_line(&line) else {
                     continue;
                 };
                 if envelope.token != token {
                     break;
                 }
+                authenticated = true;
+                authenticated_in_time.store(true, Ordering::Release);
                 let accepted = current
                     .lock()
                     .ok()
@@ -781,6 +783,36 @@ fn receive_relay_state_connection(
             Err(_) => break,
         }
     }
+}
+
+fn enforce_auth_deadline(stream: &std::net::TcpStream) -> Arc<AtomicBool> {
+    let authenticated = Arc::new(AtomicBool::new(false));
+    if let Ok(stream) = stream.try_clone() {
+        let state = authenticated.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(2));
+            if !state.load(Ordering::Acquire) {
+                let _ = stream.shutdown(std::net::Shutdown::Read);
+            }
+        });
+    }
+    authenticated
+}
+
+fn read_limited_line(
+    reader: &mut impl BufRead,
+    line: &mut String,
+    limit: usize,
+) -> std::io::Result<usize> {
+    line.clear();
+    let count = reader.take((limit + 1) as u64).read_line(line)?;
+    if line.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "bridge frame too large",
+        ));
+    }
+    Ok(count)
 }
 
 fn configure_relay_state_stream(stream: &std::net::TcpStream) -> std::io::Result<()> {
@@ -835,6 +867,13 @@ fn receive_workspace_terminal_connection(
     let Ok(command_writer) = stream.try_clone() else {
         return;
     };
+    if command_writer
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .is_err()
+    {
+        return;
+    }
+    let authenticated_in_time = enforce_auth_deadline(&stream);
     let mut reader = BufReader::new(stream);
     let connection_generation = match current.lock() {
         Ok(mut state) => {
@@ -846,14 +885,14 @@ fn receive_workspace_terminal_connection(
     };
     let mut line = String::new();
     let mut authenticated = false;
+    let connected_at = Instant::now();
     while alive.load(Ordering::Acquire) {
-        line.clear();
-        match reader.read_line(&mut line) {
+        if !authenticated && connected_at.elapsed() >= Duration::from_secs(2) {
+            break;
+        }
+        match read_limited_line(&mut reader, &mut line, 512 * 1024) {
             Ok(0) => break,
             Ok(_) => {
-                if line.len() > 512 * 1024 {
-                    break;
-                }
                 let Ok(envelope) = decode_gui_workspace_terminal_line(&line) else {
                     continue;
                 };
@@ -861,6 +900,7 @@ fn receive_workspace_terminal_connection(
                     break;
                 }
                 authenticated = true;
+                authenticated_in_time.store(true, Ordering::Release);
                 let GuiWorkspaceTerminalMessage::Event(event) = envelope.message else {
                     continue;
                 };
@@ -881,9 +921,7 @@ fn receive_workspace_terminal_connection(
             Err(_) => break,
         }
     }
-    if authenticated
-        && let Ok(mut state) = current.lock()
-    {
+    if authenticated && let Ok(mut state) = current.lock() {
         clear_workspace_terminal_writer(&mut state, connection_generation);
     }
 }
@@ -1088,7 +1126,9 @@ fn write_workspace_terminal_command(
     writer
         .write_all(line.as_bytes())
         .context("failed to write workspace terminal command")?;
-    writer.flush().context("failed to flush workspace terminal command")
+    writer
+        .flush()
+        .context("failed to flush workspace terminal command")
 }
 
 fn accept_relay_snapshot(
@@ -1266,6 +1306,19 @@ mod tests {
         let mut scanner = PairingUrlScanner::new(false);
         let osc = format!("\x1b]9779;{URL}\x07");
         assert_eq!(scanner.feed(osc.as_bytes()), None);
+    }
+
+    #[test]
+    fn bridge_rejects_oversized_line_before_allocating_the_rest() {
+        let mut reader = BufReader::new(std::io::Cursor::new(vec![b'a'; 100_000]));
+        let mut line = String::new();
+        assert_eq!(
+            read_limited_line(&mut reader, &mut line, 1024)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert!(line.len() <= 1025);
     }
 
     #[test]

@@ -57,30 +57,16 @@ relaycat-cli + relaycat-workspace
       Relay -> Mobile App
 ```
 
-GUI 会按以下顺序定位 `relaycat` 可执行文件：
-
-1. `RELAYCAT_BIN` 环境变量；
-2. GUI 可执行文件同目录中的打包版本；
-3. 源码工作区中的 CLI release/debug 产物；
-4. 系统 `PATH`。
+Relay 会话重执行 GUI 自身的可执行文件，并通过已链接的 `relaycat-cli` crate 驱动加密配对与终端镜像；不需要单独安装 `relaycat` CLI 可执行文件。
 
 ## 开发
 
-需要 Node.js、Rust stable、Tauri 2 所需的系统依赖，以及一个可用的 `relaycat` CLI 构建产物。
+需要 Node.js、Rust stable 和 Tauri 2 所需的系统依赖。CLI 能力在编译时通过本地 Rust crate 链接，无需先构建独立的 CLI 程序。
 
 ```bash
-cd ../relaycat-cli
-cargo build --release -p relaycat-cli
-
 cd ../relaycat-gui
-npm install
+npm ci
 npm run tauri dev
-```
-
-也可以设置 CLI 路径：
-
-```bash
-RELAYCAT_BIN=/absolute/path/to/relaycat npm run tauri dev
 ```
 
 Linux 通常还需要 `libwebkit2gtk-4.1-dev`、`libgtk-3-dev`、`libayatana-appindicator3-dev`、`librsvg2-dev`、`build-essential`、`pkg-config` 和 `patchelf` 等系统依赖。

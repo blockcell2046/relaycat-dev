@@ -15,6 +15,7 @@ import {
   historyNearBottom,
   canRenderMarkdown,
   isMarkdownPreviewPath,
+  isCurrentPreviewRequest,
   LOCAL_PREVIEW_LIMITS,
   MARKDOWN_RENDER_LIMIT,
   formatWorkspaceEntrySize,
@@ -375,4 +376,13 @@ test("appended workspace directory pages skip paths already rendered", () => {
       { relative_path: "src/c.ts", name: "c.ts" },
     ],
   );
+});
+
+test("Git and history previews reject stale or cross-mode results", () => {
+  const request = { token: 2, project: "/project", revision: 3, mode: "git" };
+  assert.equal(isCurrentPreviewRequest(request, { ...request }), true);
+  assert.equal(isCurrentPreviewRequest(request, { ...request, token: 3 }), false);
+  assert.equal(isCurrentPreviewRequest(request, { ...request, mode: "history" }), false);
+  assert.equal(isCurrentPreviewRequest(request, { ...request, project: "/other" }), false);
+  assert.equal(isCurrentPreviewRequest(request, { ...request, revision: 4 }), false);
 });

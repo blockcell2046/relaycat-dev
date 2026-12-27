@@ -111,7 +111,8 @@ test("the workspace rail labels itself and hints once", () => {
 test("destructive prompts state the concrete consequences", () => {
   assert.match(workspacePanel, /workspace_reset_hard_confirm/);
   assert.match(workspacePanel, /workspace_reset_mixed_confirm/);
-  assert.match(workspacePanel, /lastGitSections\.unstaged\.length/);
+  assert.match(i18nSource, /永久丢弃所有已暂存和未暂存的已跟踪文件修改/);
+  assert.match(i18nSource, /discard all staged and unstaged changes to tracked files/);
   assert.match(workspacePanel, /workspace_revert_confirm/);
   assert.doesNotMatch(workspacePanel, /workspace_danger_confirm/);
 });
