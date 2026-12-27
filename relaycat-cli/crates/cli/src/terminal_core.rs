@@ -56,6 +56,7 @@ pub(crate) const MAX_TERMINAL_CELL_TEXT_BYTES: usize = 64;
 /// to the app's local cache.
 const TERMINAL_HISTORY_MAX_ROWS: usize = 2048;
 const TERMINAL_HISTORY_MAX_CELLS: usize = MAX_TERMINAL_CELLS;
+const TERMINAL_RETAINED_PATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 fn collect_row_attr_ids<'a>(rows: impl Iterator<Item = &'a TerminalRow>, used: &mut BTreeSet<u32>) {
     for row in rows {
@@ -192,6 +193,7 @@ pub struct TerminalCore {
     screen_rows: Vec<TerminalRow>,
     next_line_id: u64,
     retained_patches: VecDeque<TerminalPatchV2>,
+    retained_patch_bytes: usize,
     patch_retention: usize,
     parser: vt100::Parser<TerminalCallbacks>,
 }
@@ -925,6 +927,7 @@ impl TerminalCore {
             screen_rows,
             next_line_id,
             retained_patches: VecDeque::new(),
+            retained_patch_bytes: 0,
             patch_retention: config.patch_retention,
             parser,
         }
@@ -1004,7 +1007,7 @@ impl TerminalCore {
         self.attrs = new_attrs;
         // Retained patches still reference the old ids and the app's current
         // table; they can no longer be replayed for resume.
-        self.retained_patches.clear();
+        self.clear_retained_patches();
         self.emitted_attrs_len = 0;
         Some(remap)
     }
@@ -1861,6 +1864,33 @@ mod resource_limit_tests {
         assert_eq!(older.attrs.len(), attrs.len());
         assert!(!older.has_more);
         assert!(transcript_chunk_v2_encoded_len(&older) <= TERMINAL_RELAY_SAFE_PLAIN_MSG_BYTES);
+    }
+
+    #[test]
+    fn retained_patch_cache_has_a_byte_budget_and_falls_back_to_snapshot() {
+        let mut core = TerminalCore::new(TerminalCoreConfig {
+            terminal_run_id: "bounded-cache".into(),
+            cols: 80,
+            rows: 24,
+            patch_retention: 4_096,
+        });
+        let base = core.snapshot();
+        for index in 0..32 {
+            core.apply_ops(vec![PatchOp::SetTitle(format!("{index}-{}", "x".repeat(400_000)))]);
+        }
+        assert!(core.retained_patches.len() < 32);
+        assert!(core.retained_patch_bytes <= TERMINAL_RETAINED_PATCH_MAX_BYTES);
+        assert_eq!(core.retained_patch_bytes,
+            core.retained_patches.iter().map(terminal_patch_v2_encoded_len).sum::<usize>());
+        assert!(core.retained_patches_after(base.snapshot_id, 0).is_none());
+        let recovered = core.resume_messages(&ResumeV2 {
+            terminal_run_id: Some(base.terminal_run_id),
+            last_snapshot_id: Some(base.snapshot_id),
+            last_applied_state_seq: 0,
+            input_stream_id: "stream".into(),
+            last_input_ack: 0,
+        }).unwrap();
+        assert!(matches!(recovered.first(), Some(PlainMsg::TerminalSnapshotV2(_))));
     }
 
     #[test]

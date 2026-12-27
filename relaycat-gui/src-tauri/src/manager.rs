@@ -128,7 +128,7 @@ struct LiveSession {
 }
 
 const WORKSPACE_TERMINAL_REPLAY_LIMIT: usize = 2 * 1024 * 1024;
-const TERMINAL_REPLAY_RESET: &[u8] = b"\x1b[0m\x1b[H\x1b[2J";
+const WORKSPACE_TERMINAL_MAX_KEYFRAME_BYTES: usize = 32 * 1024 * 1024;
 
 struct WorkspaceTerminalState {
     token: String,
@@ -137,6 +137,7 @@ struct WorkspaceTerminalState {
     next_connection_generation: u64,
     shell_id: Option<String>,
     replay: Vec<u8>,
+    screen: Option<vt100::Parser>,
     output_seq: u64,
     exited: bool,
     exit_code: Option<i32>,
@@ -151,6 +152,7 @@ impl WorkspaceTerminalState {
             next_connection_generation: 1,
             shell_id: None,
             replay: Vec::new(),
+            screen: None,
             output_seq: 0,
             exited: false,
             exit_code: None,
@@ -285,6 +287,8 @@ pub(crate) struct RelayEvent {
     /// For `error`: the relay's free-text reason.
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote_grid: Option<relaycat_cli::gui_bridge::GuiRemoteGrid>,
 }
 
 impl RelayEvent {
@@ -296,6 +300,7 @@ impl RelayEvent {
             code: snapshot.code.clone(),
             retryable: snapshot.retryable,
             message: snapshot.message.clone(),
+            remote_grid: snapshot.remote_grid,
         }
     }
 }
@@ -949,8 +954,10 @@ fn apply_workspace_terminal_event(
                     code: None,
                 });
             }
-            GuiWorkspaceTerminalEvent::Started { shell_id } => {
+            GuiWorkspaceTerminalEvent::Started { shell_id, cols, rows } => {
                 state.shell_id = Some(shell_id.clone());
+                let (cols, rows) = bounded_workspace_screen_size(cols, rows);
+                state.screen = Some(vt100::Parser::new(rows, cols, 0));
                 state.replay.clear();
                 state.exited = false;
                 state.exit_code = None;
@@ -962,6 +969,16 @@ fn apply_workspace_terminal_event(
                     output_seq: None,
                     code: None,
                 });
+            }
+            GuiWorkspaceTerminalEvent::Resized { shell_id, cols, rows } => {
+                if !workspace_terminal_event_is_current(&state, &shell_id) {
+                    return;
+                }
+                let (cols, rows) = bounded_workspace_screen_size(cols, rows);
+                if let Some(screen) = state.screen.as_mut() {
+                    screen.screen_mut().set_size(rows, cols);
+                    state.replay = bounded_workspace_screen_keyframe(screen);
+                }
             }
             GuiWorkspaceTerminalEvent::Output { shell_id, bytes } => {
                 if !workspace_terminal_event_is_current(&state, &shell_id) {
@@ -1011,109 +1028,44 @@ fn workspace_terminal_event_is_current(state: &WorkspaceTerminalState, shell_id:
     state.shell_id.as_deref() == Some(shell_id)
 }
 
+fn bounded_workspace_screen_size(cols: u16, rows: u16) -> (u16, u16) {
+    let cols = cols.clamp(1, 4_096);
+    let rows = rows.clamp(1, 4_096);
+    let rows = usize::from(rows).min(262_144 / usize::from(cols)) as u16;
+    (cols, rows)
+}
+
+fn workspace_screen_keyframe(parser: &vt100::Parser) -> Vec<u8> {
+    let screen = parser.screen();
+    let mut frame = b"\x1bc".to_vec();
+    if screen.alternate_screen() {
+        frame.extend_from_slice(b"\x1b[?1049h");
+    }
+    frame.extend(screen.state_formatted());
+    frame
+}
+
+fn bounded_workspace_screen_keyframe(parser: &vt100::Parser) -> Vec<u8> {
+    let frame = workspace_screen_keyframe(parser);
+    if frame.len() <= WORKSPACE_TERMINAL_MAX_KEYFRAME_BYTES {
+        frame
+    } else {
+        b"\x1bc\r\n[terminal snapshot exceeds limit]".to_vec()
+    }
+}
+
 fn record_workspace_terminal_output(state: &mut WorkspaceTerminalState, bytes: &[u8]) -> u64 {
     state.output_seq = state.output_seq.saturating_add(1);
-    append_workspace_terminal_replay(&mut state.replay, bytes);
-    state.output_seq
-}
-
-fn append_workspace_terminal_replay(replay: &mut Vec<u8>, bytes: &[u8]) {
-    replay.extend_from_slice(bytes);
-    trim_terminal_replay(replay, WORKSPACE_TERMINAL_REPLAY_LIMIT);
-}
-
-fn trim_terminal_replay(replay: &mut Vec<u8>, limit: usize) {
-    if replay.len() <= limit {
-        return;
+    if let Some(screen) = state.screen.as_mut() {
+        screen.process(bytes);
     }
-    if limit <= TERMINAL_REPLAY_RESET.len() {
-        replay.clear();
-        replay.extend_from_slice(&TERMINAL_REPLAY_RESET[..limit]);
-        return;
-    }
-
-    let suffix_budget = limit - TERMINAL_REPLAY_RESET.len();
-    let minimum_start = replay.len().saturating_sub(suffix_budget);
-    let safe_start = terminal_replay_safe_start(replay, minimum_start);
-    let suffix = replay[safe_start..].to_vec();
-    replay.clear();
-    replay.extend_from_slice(TERMINAL_REPLAY_RESET);
-    replay.extend_from_slice(&suffix);
-}
-
-#[derive(Clone, Copy)]
-enum TerminalReplayParserState {
-    Ground,
-    Escape,
-    Csi,
-    Osc,
-    OscEscape,
-    String,
-    StringEscape,
-}
-
-fn terminal_replay_safe_start(bytes: &[u8], minimum_start: usize) -> usize {
-    use TerminalReplayParserState::*;
-
-    let mut state = Ground;
-    for (index, byte) in bytes.iter().copied().enumerate() {
-        if index >= minimum_start && matches!(state, Ground) && byte & 0b1100_0000 != 0b1000_0000 {
-            return index;
+    state.replay.extend_from_slice(bytes);
+    if state.replay.len() > WORKSPACE_TERMINAL_REPLAY_LIMIT {
+        if let Some(screen) = state.screen.as_ref() {
+            state.replay = bounded_workspace_screen_keyframe(screen);
         }
-
-        state = match state {
-            Ground => {
-                if byte == 0x1b {
-                    Escape
-                } else {
-                    Ground
-                }
-            }
-            Escape => match byte {
-                b'[' => Csi,
-                b']' => Osc,
-                b'P' | b'X' | b'^' | b'_' => String,
-                0x20..=0x2f => Escape,
-                _ => Ground,
-            },
-            Csi => {
-                if byte == 0x1b {
-                    Escape
-                } else if (0x40..=0x7e).contains(&byte) {
-                    Ground
-                } else {
-                    Csi
-                }
-            }
-            Osc => match byte {
-                0x07 => Ground,
-                0x1b => OscEscape,
-                _ => Osc,
-            },
-            OscEscape => {
-                if byte == b'\\' {
-                    Ground
-                } else {
-                    Osc
-                }
-            }
-            String => {
-                if byte == 0x1b {
-                    StringEscape
-                } else {
-                    String
-                }
-            }
-            StringEscape => {
-                if byte == b'\\' {
-                    Ground
-                } else {
-                    String
-                }
-            }
-        };
     }
-    bytes.len()
+    state.output_seq
 }
 
 fn write_workspace_terminal_command(
@@ -1375,34 +1327,64 @@ mod tests {
     }
 
     #[test]
-    fn workspace_terminal_replay_never_starts_inside_utf8_text_after_trimming() {
-        let mut replay = vec![b'a'];
-        replay.extend_from_slice("中文".as_bytes());
-        replay.resize(WORKSPACE_TERMINAL_REPLAY_LIMIT, b'x');
-
-        append_workspace_terminal_replay(&mut replay, b"yz");
-
-        assert!(
-            std::str::from_utf8(&replay).is_ok(),
-            "trimmed terminal replay must remain valid UTF-8"
-        );
-        assert!(replay.starts_with(b"\x1b[0m\x1b[H\x1b[2J"));
+    fn workspace_screen_size_keeps_narrow_grids_nonzero() {
+        for cols in [1, 2, 3, 4, 5, 4_096] {
+            let (actual_cols, rows) = bounded_workspace_screen_size(cols, 4_096);
+            assert_eq!(actual_cols, cols);
+            assert!(rows > 0);
+            assert!(u32::from(cols) * u32::from(rows) <= 262_144);
+        }
+        assert_eq!(bounded_workspace_screen_size(1, 4_096), (1, 4_096));
+        assert_eq!(bounded_workspace_screen_size(4_096, 4_096), (4_096, 64));
     }
 
     #[test]
-    fn workspace_terminal_replay_never_starts_inside_an_ansi_sequence_after_trimming() {
-        let mut replay = vec![b'a'; 12];
-        replay.extend_from_slice(b"\x1b[31mcolored");
-        replay.resize(WORKSPACE_TERMINAL_REPLAY_LIMIT, b'x');
+    fn workspace_terminal_replay_restores_alternate_screen_after_trimming() {
+        let mut state = WorkspaceTerminalState::new("secret-token".into());
+        state.screen = Some(vt100::Parser::new(4, 20, 0));
+        let mut output = b"\x1b[?1049h".to_vec();
+        output.extend(std::iter::repeat_n(b'X', WORKSPACE_TERMINAL_REPLAY_LIMIT));
+        output.extend_from_slice(b"\x1b[2J\x1b[HOK");
+        record_workspace_terminal_output(&mut state, &output);
 
-        append_workspace_terminal_replay(&mut replay, b"xyz");
+        assert!(state.replay.starts_with(b"\x1bc\x1b[?1049h"));
+        let mut restored = vt100::Parser::new(4, 20, 0);
+        restored.process(&state.replay);
+        assert!(restored.screen().alternate_screen());
+        assert_eq!(restored.screen().contents(), state.screen.as_ref().unwrap().screen().contents());
+        assert_eq!(restored.screen().cursor_position(), state.screen.as_ref().unwrap().screen().cursor_position());
+    }
 
-        assert!(replay.starts_with(b"\x1b[0m\x1b[H\x1b[2J"));
-        let suffix = replay.strip_prefix(b"\x1b[0m\x1b[H\x1b[2J").unwrap();
-        assert!(
-            suffix.starts_with(b"colored"),
-            "trimming inside CSI should advance to the next parser ground state"
-        );
+    #[test]
+    fn workspace_terminal_replay_keeps_unicode_and_input_modes() {
+        let mut state = WorkspaceTerminalState::new("secret-token".into());
+        state.screen = Some(vt100::Parser::new(4, 20, 0));
+        let mut output = b"\x1b[?2004h".to_vec();
+        output.extend(std::iter::repeat_n(b'X', WORKSPACE_TERMINAL_REPLAY_LIMIT));
+        output.extend_from_slice("\x1b[2J\x1b[H中文".as_bytes());
+        record_workspace_terminal_output(&mut state, &output);
+
+        assert!(std::str::from_utf8(&state.replay).is_ok());
+        let mut restored = vt100::Parser::new(4, 20, 0);
+        restored.process(&state.replay);
+        assert_eq!(restored.screen().contents(), state.screen.as_ref().unwrap().screen().contents());
+        assert!(restored.screen().bracketed_paste());
+    }
+
+    #[test]
+    fn workspace_terminal_keyframe_tracks_resize_and_cursor_style() {
+        let mut state = WorkspaceTerminalState::new("token".into());
+        state.screen = Some(vt100::Parser::new(4, 20, 0));
+        record_workspace_terminal_output(&mut state, b"\x1b[9mred\x1b[6 q");
+        let screen = state.screen.as_mut().unwrap();
+        screen.screen_mut().set_size(6, 30);
+        state.replay = workspace_screen_keyframe(screen);
+
+        let mut restored = vt100::Parser::new(6, 30, 0);
+        restored.process(&state.replay);
+        assert_eq!(restored.screen().size(), (6, 30));
+        assert_eq!(restored.screen().cursor_style(), vt100::CursorStyle::Bar);
+        assert!(restored.screen().cell(0, 0).unwrap().strikethrough());
     }
 
     #[test]

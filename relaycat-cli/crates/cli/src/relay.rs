@@ -416,7 +416,11 @@ fn workspace_terminal_control_messages(
         match action {
             WorkspaceTerminalAction::Write(bytes) => service.write_workspace_shell(bytes),
             WorkspaceTerminalAction::Resize { cols, rows } => {
-                service.resize_workspace_shell(cols, rows)
+                let result = service.resize_workspace_shell(cols, rows);
+                if result.is_ok() {
+                    publish_gui_workspace_size(service);
+                }
+                result
             }
             WorkspaceTerminalAction::Close => {
                 service.close_workspace_shell()
@@ -431,6 +435,18 @@ fn workspace_terminal_control_messages(
         .collect())
 }
 
+fn publish_gui_workspace_size(service: &WorkspaceService) {
+    if let Some(descriptor) = service.shell_descriptors().into_iter().next() {
+        crate::gui_bridge::publish_gui_workspace_terminal_event(
+            crate::gui_bridge::GuiWorkspaceTerminalEvent::Resized {
+                shell_id: descriptor.shell_id,
+                cols: descriptor.cols,
+                rows: descriptor.rows,
+            },
+        );
+    }
+}
+
 fn handle_gui_workspace_command(
     service: &WorkspaceService,
     command: crate::gui_bridge::GuiWorkspaceTerminalCommand,
@@ -443,7 +459,11 @@ fn handle_gui_workspace_command(
         GuiWorkspaceTerminalCommand::Detach => Ok(()),
         GuiWorkspaceTerminalCommand::Input { bytes } => service.write_workspace_shell(bytes),
         GuiWorkspaceTerminalCommand::Resize { cols, rows } => {
-            service.resize_workspace_shell(cols, rows)
+            let result = service.resize_workspace_shell(cols, rows);
+            if result.is_ok() {
+                publish_gui_workspace_size(service);
+            }
+            result
         }
         GuiWorkspaceTerminalCommand::Close => service.close_workspace_shell(),
     }
@@ -2144,6 +2164,8 @@ where
                                 crate::gui_bridge::publish_gui_workspace_terminal_event(
                                     crate::gui_bridge::GuiWorkspaceTerminalEvent::Started {
                                         shell_id: descriptor.shell_id.clone(),
+                                        cols: descriptor.cols,
+                                        rows: descriptor.rows,
                                     },
                                 );
                             }

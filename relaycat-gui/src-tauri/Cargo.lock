@@ -3531,6 +3531,7 @@ dependencies = [
  "tauri-plugin-process",
  "tauri-plugin-updater",
  "url",
+ "vt100",
  "windows-sys 0.59.0",
 ]
 

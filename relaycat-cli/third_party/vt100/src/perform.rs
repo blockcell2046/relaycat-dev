@@ -141,6 +141,15 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
                     );
                 }
             },
+            Some(b' ') if c == 'q' => {
+                let code = params
+                    .iter()
+                    .next()
+                    .and_then(|part| part.first())
+                    .copied()
+                    .unwrap_or(0);
+                self.screen.decscusr(code, unhandled);
+            }
             Some(b'?') => match c {
                 'J' => self
                     .screen

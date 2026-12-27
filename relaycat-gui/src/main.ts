@@ -22,6 +22,7 @@ import { MAX_TAB_COUNT, canCreateTab } from "./tab-limit";
 import { createWithCancellation } from "./session-lifecycle";
 import { tabScrollState } from "./tab-scroll";
 import { shouldApplyRelaySnapshot } from "./relay-state";
+import { isValidRemoteGrid } from "./remote-grid";
 import { projectRowMenuItems } from "./project-row-menu";
 import { isCurrentPairingRender, restoreTerminalFocusAfterOverlayClose } from "./pairing-focus";
 import { runSplitAction } from "./split-action";
@@ -63,6 +64,7 @@ type RelayEvent = {
   code?: string;
   retryable?: boolean;
   message?: string;
+  remote_grid?: { cols: number; rows: number };
 };
 type Diag = {
   relay_engine: string;
@@ -90,8 +92,8 @@ interface Tab {
   tabEl: HTMLDivElement;
   pairUrl?: string;
   // Negotiated child PTY grid pushed by the CLI over the Windows pipe bridge
-  // (private OSC 9780). When set, the terminal is pinned to this size and the
-  // extra desktop-window space is letterboxed, so the desktop renders the same
+  // over authenticated relay state. When set, the terminal is pinned to this
+  // size and the extra desktop-window space is letterboxed, so the desktop renders the same
   // layout as the phone (which is what a full-screen TUI drew for). Unset on
   // macOS/Linux and for local sessions, where the terminal just fits the window.
   remoteGrid?: { cols: number; rows: number };
@@ -102,8 +104,6 @@ interface Tab {
 }
 
 const MAX_PASTE_BYTES = 2 * 1024 * 1024;
-const MAX_REMOTE_GRID_COLS = 1000;
-const MAX_REMOTE_GRID_ROWS = 500;
 
 function enqueueSessionInput(tab: Tab, data: string): void {
   if (!data || tab.id.startsWith("failed-") || tab.state === "exited") return;
@@ -792,28 +792,6 @@ async function createTab(tool: string, project: string, relay: string) {
     tab.title = tt;
     refreshTabEl(tab);
     if (activeId === tab.id) renderStatusbar();
-  });
-  // Private OSC 9780 ("<cols>;<rows>") carries the negotiated child PTY grid
-  // from the CLI (Windows pipe bridge only). A positive grid means remote mode:
-  // pin the terminal to it and letterbox the extra window space so the desktop
-  // matches the phone. "0;0" means local (Ctrl-G) mode: unpin and fit the full
-  // desktop window, since the child is then sized to the whole window.
-  term.parser.registerOscHandler(9780, (data) => {
-    const [c, r] = data.split(";").map((n) => parseInt(n, 10));
-    if (c === 0 && r === 0) {
-      clearRemoteGrid(tab);
-      return true;
-    }
-    if (
-      Number.isFinite(c) &&
-      Number.isFinite(r) &&
-      c >= 1 &&
-      c <= MAX_REMOTE_GRID_COLS &&
-      r >= 1 &&
-      r <= MAX_REMOTE_GRID_ROWS
-    )
-      applyRemoteGrid(tab, c, r);
-    return true;
   });
 
   if (relay) {
@@ -2244,6 +2222,11 @@ function applyRelayEvent(payload: RelayEvent) {
   )
     return;
   tab.relayRevision = payload.revision;
+  if (payload.remote_grid) {
+    const { cols, rows } = payload.remote_grid;
+    if (cols === 0 && rows === 0) clearRemoteGrid(tab);
+    else if (isValidRemoteGrid(cols, rows)) applyRemoteGrid(tab, cols, rows);
+  }
   const state = payload.state;
   if (state === "paired") {
     // Green only when the terminal stream is actually live, not merely

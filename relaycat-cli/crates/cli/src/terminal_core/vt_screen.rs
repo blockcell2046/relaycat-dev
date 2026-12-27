@@ -6,7 +6,11 @@ pub(crate) fn cursor_from_vt_screen(screen: &vt100::Screen) -> CursorState {
         row,
         col,
         visible: !screen.hide_cursor(),
-        style: CursorStyle::Block,
+        style: match screen.cursor_style() {
+            vt100::CursorStyle::Block => CursorStyle::Block,
+            vt100::CursorStyle::Underline => CursorStyle::Underline,
+            vt100::CursorStyle::Bar => CursorStyle::Bar,
+        },
     }
 }
 

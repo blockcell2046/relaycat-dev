@@ -32,48 +32,18 @@ fn emit_pairing_url_for_gui(url: &str) {
     let _ = io::stdout().flush();
 }
 
-/// OSC identifier used to tell the GUI host the negotiated child PTY size
-/// (`"<cols>;<rows>"`). Like [`GUI_PAIRING_URL_OSC`] it is a private code that
-/// xterm.js ignores unless a handler is registered; the GUI registers one so it
-/// can shrink its terminal grid to the negotiated size and letterbox the extra
-/// desktop-window space, keeping the desktop layout identical to the phone.
-const GUI_REMOTE_SIZE_OSC: &str = "9780";
-
-/// Push the negotiated child PTY `(cols, rows)` to the GUI host over the pipe
-/// bridge. No-op off the Windows GUI pipe bridge (real terminals and the
-/// macOS/Linux PTY-hosted relay child have no GUI grid to resize).
-///
-/// The whole sequence is written under a single stdout lock so it can never
-/// interleave with the PTY-output copy thread mid-escape (both use the global
-/// stdout lock per `write_all`).
+/// Publish the negotiated grid over the authenticated GUI state bridge,
+/// not terminal output that a child process could forge.
 pub(crate) fn emit_remote_size_for_gui(cols: u16, rows: u16) {
-    if !crate::gui_bridge::gui_bridge_pipe_mode() || cols == 0 || rows == 0 {
-        return;
+    if crate::gui_bridge::gui_bridge_pipe_mode() && cols > 0 && rows > 0 {
+        crate::gui_bridge::publish_gui_remote_grid(cols, rows);
     }
-    write_remote_size_osc(cols, rows);
 }
 
-/// Tell the GUI host to stop pinning/letterboxing its terminal to a negotiated
-/// grid and just fit the desktop window again. Sent when the relay enters local
-/// (Ctrl-G) mode, where the child PTY is sized to the full desktop window, so
-/// the desktop terminal must use its full width rather than the phone grid.
-/// No-op off the Windows GUI pipe bridge. Encoded as `"0;0"` on the same private
-/// OSC the GUI already handles.
 pub(crate) fn clear_remote_size_for_gui() {
-    if !crate::gui_bridge::gui_bridge_pipe_mode() {
-        return;
+    if crate::gui_bridge::gui_bridge_pipe_mode() {
+        crate::gui_bridge::publish_gui_remote_grid(0, 0);
     }
-    write_remote_size_osc(0, 0);
-}
-
-/// Write the remote-size OSC under a single stdout lock so it can never
-/// interleave with the PTY-output copy thread mid-escape.
-fn write_remote_size_osc(cols: u16, rows: u16) {
-    let seq = format!("\x1b]{GUI_REMOTE_SIZE_OSC};{cols};{rows}\x07");
-    let stdout = io::stdout();
-    let mut handle = stdout.lock();
-    let _ = handle.write_all(seq.as_bytes());
-    let _ = handle.flush();
 }
 
 /// Write the pairing URL to the GUI's poll file (see
