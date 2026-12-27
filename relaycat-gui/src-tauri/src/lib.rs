@@ -720,41 +720,43 @@ struct ClearReport {
 /// category is opt-in. Running sessions are unaffected.
 #[tauri::command]
 fn clear_sensitive_data(opts: ClearOpts) -> Result<ClearReport, String> {
-    let path = recent_store::recent_file_path().map_err(|e| e.to_string())?;
-    let store = RecentStore::load(&path).map_err(|e| e.to_string())?;
     let mut report = ClearReport::default();
-    let projects = pairing_index::known_projects(&store)?;
+    if opts.pairings || opts.logs || opts.recents {
+        let path = recent_store::recent_file_path().map_err(|e| e.to_string())?;
+        let store = RecentStore::load(&path).map_err(|e| e.to_string())?;
+        let projects = pairing_index::known_projects_for_cleanup(&store, opts.pairings || opts.logs)?;
 
-    if opts.pairings {
-        for project in &projects {
-            for kind in pairing_index::paired_kinds(project)? {
-                let session_path = pairing_store::session_file_path(project, &kind);
-                if session_path.exists() {
-                    report.pairings_removed += 1;
+        if opts.pairings {
+            for project in &projects {
+                for kind in pairing_index::paired_kinds(project)? {
+                    let session_path = pairing_store::session_file_path(project, &kind);
+                    if session_path.exists() {
+                        report.pairings_removed += 1;
+                    }
+                    remove_pairing_for(project, &kind)?;
                 }
-                remove_pairing_for(project, &kind)?;
-            }
-            remove_orphan_pairing_files(project)?;
-        }
-    }
-
-    if opts.logs {
-        for project in &projects {
-            let log_path = project.join(pairing_store::RELAYCAT_DIR).join("cli.log");
-            if remove_if_exists(&log_path)? {
-                report.logs_removed += 1;
+                remove_orphan_pairing_files(project)?;
             }
         }
-    }
 
-    if opts.recents {
-        if !opts.pairings || !opts.logs {
-            pairing_index::preserve_recents(&store)?;
+        if opts.logs {
+            for project in &projects {
+                let log_path = project.join(pairing_store::RELAYCAT_DIR).join("cli.log");
+                if remove_if_exists(&log_path)? {
+                    report.logs_removed += 1;
+                }
+            }
         }
-        report.recents_removed = store.records().len() as u32;
-        RecentStore::new(Vec::new())
-            .save(&path)
-            .map_err(|e| e.to_string())?;
+
+        if opts.recents {
+            if !opts.pairings || !opts.logs {
+                pairing_index::preserve_recents(&store)?;
+            }
+            report.recents_removed = store.records().len() as u32;
+            RecentStore::new(Vec::new())
+                .save(&path)
+                .map_err(|e| e.to_string())?;
+        }
     }
 
     if opts.crash_log
