@@ -10,10 +10,10 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -80,7 +80,10 @@ pub enum GuiWorkspaceTerminalCommand {
         #[serde(with = "base64_bytes")]
         bytes: Vec<u8>,
     },
-    Resize { cols: u16, rows: u16 },
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
     Close,
 }
 
@@ -103,7 +106,10 @@ pub enum GuiWorkspaceTerminalEvent {
         #[serde(with = "base64_bytes")]
         bytes: Vec<u8>,
     },
-    Exit { shell_id: String, code: Option<i32> },
+    Exit {
+        shell_id: String,
+        code: Option<i32>,
+    },
     Heartbeat,
 }
 
@@ -269,6 +275,127 @@ static GUI_WORKSPACE_TERMINAL_EVENT_SENDER: OnceLock<SyncSender<GuiWorkspaceTerm
 static GUI_WORKSPACE_TERMINAL_COMMAND_RECEIVER: OnceLock<
     Mutex<Receiver<GuiWorkspaceTerminalCommand>>,
 > = OnceLock::new();
+static GUI_WORKSPACE_TERMINAL_SCREEN: Mutex<GuiWorkspaceScreen> = Mutex::new(GuiWorkspaceScreen {
+    shell_id: None,
+    parser: None,
+    exited: None,
+    needs_resync: false,
+});
+
+struct GuiWorkspaceScreen {
+    shell_id: Option<String>,
+    parser: Option<vt100::Parser>,
+    exited: Option<Option<i32>>,
+    needs_resync: bool,
+}
+
+impl GuiWorkspaceScreen {
+    fn observe(&mut self, event: &GuiWorkspaceTerminalEvent) {
+        match event {
+            GuiWorkspaceTerminalEvent::Started {
+                shell_id,
+                cols,
+                rows,
+            } => {
+                self.shell_id = Some(shell_id.clone());
+                let (rows, cols) = bounded_workspace_grid(*rows, *cols);
+                self.parser = Some(vt100::Parser::new(rows, cols, 0));
+                self.exited = None;
+            }
+            GuiWorkspaceTerminalEvent::Resized {
+                shell_id,
+                cols,
+                rows,
+            } if self.shell_id.as_deref() == Some(shell_id) => {
+                if let Some(parser) = &mut self.parser {
+                    let (rows, cols) = bounded_workspace_grid(*rows, *cols);
+                    parser.screen_mut().set_size(rows, cols);
+                }
+            }
+            GuiWorkspaceTerminalEvent::Output { shell_id, bytes }
+                if self.shell_id.as_deref() == Some(shell_id) =>
+            {
+                if let Some(parser) = &mut self.parser {
+                    parser.process(bytes);
+                }
+            }
+            GuiWorkspaceTerminalEvent::Exit { shell_id, code }
+                if self.shell_id.as_deref() == Some(shell_id) =>
+            {
+                self.exited = Some(*code);
+            }
+            _ => {}
+        }
+    }
+
+    fn keyframe_events(&self) -> Vec<GuiWorkspaceTerminalEvent> {
+        let (Some(shell_id), Some(parser)) = (&self.shell_id, &self.parser) else {
+            return Vec::new();
+        };
+        let screen = parser.screen();
+        let (rows, cols) = screen.size();
+        let mut frame = b"\x1bc".to_vec();
+        if screen.alternate_screen() {
+            frame.extend_from_slice(b"\x1b[?1049h");
+        }
+        frame.extend(screen.state_formatted());
+        let mut events = vec![GuiWorkspaceTerminalEvent::Started {
+            shell_id: shell_id.clone(),
+            cols,
+            rows,
+        }];
+        // The GUI's newline-delimited bridge caps frames at 512 KiB. Split
+        // the VT byte stream; its parser handles sequences across messages.
+        for bytes in frame.chunks(128 * 1024) {
+            events.push(GuiWorkspaceTerminalEvent::Output {
+                shell_id: shell_id.clone(),
+                bytes: bytes.to_vec(),
+            });
+        }
+        if let Some(code) = self.exited {
+            events.push(GuiWorkspaceTerminalEvent::Exit {
+                shell_id: shell_id.clone(),
+                code,
+            });
+        }
+        events
+    }
+}
+
+fn bounded_workspace_grid(rows: u16, cols: u16) -> (u16, u16) {
+    let cols = cols.clamp(1, 4_096);
+    let rows = rows
+        .clamp(1, 4_096)
+        .min((262_144 / usize::from(cols)) as u16);
+    (rows, cols)
+}
+
+fn queue_workspace_event(
+    sender: &SyncSender<GuiWorkspaceTerminalEvent>,
+    screen: &Mutex<GuiWorkspaceScreen>,
+    event: GuiWorkspaceTerminalEvent,
+) {
+    let Ok(mut screen) = screen.lock() else {
+        return;
+    };
+    screen.observe(&event);
+    if !screen.needs_resync && matches!(sender.try_send(event), Err(TrySendError::Full(_))) {
+        screen.needs_resync = true;
+    }
+}
+
+fn workspace_resync_events(
+    screen: &Mutex<GuiWorkspaceScreen>,
+    receiver: &Receiver<GuiWorkspaceTerminalEvent>,
+) -> Vec<GuiWorkspaceTerminalEvent> {
+    let Ok(mut screen) = screen.lock() else {
+        return Vec::new();
+    };
+    let events = screen.keyframe_events();
+    while receiver.try_recv().is_ok() {}
+    screen.needs_resync = false;
+    events
+}
 
 /// Generate a per-session token for authenticating the loopback state stream.
 pub fn new_gui_relay_state_token() -> String {
@@ -308,7 +435,10 @@ pub fn init_gui_relay_state_reporter() {
     std::thread::spawn(move || gui_relay_state_writer_loop(address, token, receiver));
 }
 
-fn publish_gui_relay_snapshot(mut snapshot: GuiRelayStateSnapshot, new_grid: Option<GuiRemoteGrid>) {
+fn publish_gui_relay_snapshot(
+    mut snapshot: GuiRelayStateSnapshot,
+    new_grid: Option<GuiRemoteGrid>,
+) {
     init_gui_relay_state_reporter();
     let Some(sender) = GUI_RELAY_STATE_SENDER.get() else {
         return;
@@ -334,19 +464,32 @@ pub fn publish_gui_relay_state(state: GuiRelayState) {
 }
 
 pub fn publish_gui_relay_error(code: String, retryable: bool, message: String) {
-    publish_gui_relay_snapshot(GuiRelayStateSnapshot::error(
-        0,
-        if code.is_empty() { "unknown".into() } else { code },
-        retryable,
-        message,
-    ), None);
+    publish_gui_relay_snapshot(
+        GuiRelayStateSnapshot::error(
+            0,
+            if code.is_empty() {
+                "unknown".into()
+            } else {
+                code
+            },
+            retryable,
+            message,
+        ),
+        None,
+    );
 }
 
 pub fn publish_gui_remote_grid(cols: u16, rows: u16) {
     init_gui_relay_state_reporter();
-    let Some(sender) = GUI_RELAY_STATE_SENDER.get() else { return };
-    let Ok(mut current) = GUI_RELAY_STATE_CURRENT.lock() else { return };
-    let mut snapshot = current.clone().unwrap_or_else(|| GuiRelayStateSnapshot::wait(0));
+    let Some(sender) = GUI_RELAY_STATE_SENDER.get() else {
+        return;
+    };
+    let Ok(mut current) = GUI_RELAY_STATE_CURRENT.lock() else {
+        return;
+    };
+    let mut snapshot = current
+        .clone()
+        .unwrap_or_else(|| GuiRelayStateSnapshot::wait(0));
     snapshot.revision = GUI_RELAY_STATE_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
     snapshot.remote_grid = Some(GuiRemoteGrid { cols, rows });
     *current = Some(snapshot.clone());
@@ -393,9 +536,7 @@ pub fn publish_gui_workspace_terminal_event(event: GuiWorkspaceTerminalEvent) {
     let Some(sender) = GUI_WORKSPACE_TERMINAL_EVENT_SENDER.get() else {
         return;
     };
-    // Backpressure the producer instead of dropping a terminal byte chunk or
-    // a resize event: either loss corrupts the GUI's reconstructed screen.
-    let _ = sender.send(event);
+    queue_workspace_event(sender, &GUI_WORKSPACE_TERMINAL_SCREEN, event);
 }
 
 pub fn try_recv_gui_workspace_terminal_command() -> Option<GuiWorkspaceTerminalCommand> {
@@ -409,7 +550,6 @@ fn gui_workspace_terminal_bridge_loop(
     event_receiver: Receiver<GuiWorkspaceTerminalEvent>,
     command_sender: Sender<GuiWorkspaceTerminalCommand>,
 ) {
-    let mut pending = None;
     loop {
         let mut stream = match TcpStream::connect_timeout(&address, Duration::from_millis(500)) {
             Ok(stream) => stream,
@@ -419,17 +559,19 @@ fn gui_workspace_terminal_bridge_loop(
             }
         };
         let _ = stream.set_nodelay(true);
+        if stream
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .is_err()
+        {
+            continue;
+        }
         let Ok(reader_stream) = stream.try_clone() else {
             continue;
         };
         let reader_token = token.clone();
         let reader_commands = command_sender.clone();
         std::thread::spawn(move || {
-            receive_gui_workspace_terminal_commands(
-                reader_stream,
-                &reader_token,
-                &reader_commands,
-            )
+            receive_gui_workspace_terminal_commands(reader_stream, &reader_token, &reader_commands)
         });
 
         if write_gui_workspace_terminal_message(
@@ -442,23 +584,46 @@ fn gui_workspace_terminal_bridge_loop(
             continue;
         }
 
+        let mut resync = true;
         loop {
-            let event = if let Some(event) = pending.take() {
-                event
+            let event = if resync {
+                None
             } else {
                 match event_receiver.recv_timeout(Duration::from_secs(1)) {
-                    Ok(event) => event,
+                    Ok(event) => Some(event),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        GuiWorkspaceTerminalEvent::Heartbeat
+                        Some(GuiWorkspaceTerminalEvent::Heartbeat)
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
                 }
             };
-            let message = GuiWorkspaceTerminalMessage::Event(event.clone());
-            if write_gui_workspace_terminal_message(&mut stream, &token, &message).is_err() {
-                if !matches!(event, GuiWorkspaceTerminalEvent::Heartbeat) {
-                    pending = Some(event);
+            let dirty = GUI_WORKSPACE_TERMINAL_SCREEN
+                .lock()
+                .is_ok_and(|screen| screen.needs_resync);
+            if resync || dirty {
+                resync = false;
+                let events =
+                    workspace_resync_events(&GUI_WORKSPACE_TERMINAL_SCREEN, &event_receiver);
+                if events.into_iter().any(|event| {
+                    write_gui_workspace_terminal_message(
+                        &mut stream,
+                        &token,
+                        &GuiWorkspaceTerminalMessage::Event(event),
+                    )
+                    .is_err()
+                }) {
+                    break;
                 }
+                continue;
+            }
+            let Some(event) = event else { continue };
+            if write_gui_workspace_terminal_message(
+                &mut stream,
+                &token,
+                &GuiWorkspaceTerminalMessage::Event(event),
+            )
+            .is_err()
+            {
                 break;
             }
         }
@@ -506,8 +671,7 @@ fn write_gui_workspace_terminal_message(
     token: &str,
     message: &GuiWorkspaceTerminalMessage,
 ) -> std::io::Result<()> {
-    let line = encode_gui_workspace_terminal_line(token, message)
-        .map_err(std::io::Error::other)?;
+    let line = encode_gui_workspace_terminal_line(token, message).map_err(std::io::Error::other)?;
     stream.write_all(line.as_bytes())?;
     stream.flush()
 }
@@ -746,9 +910,15 @@ mod tests {
     #[test]
     fn relay_state_envelope_carries_remote_grid_without_resetting_pairing_state() {
         let mut snapshot = GuiRelayStateSnapshot::paired(8);
-        snapshot.remote_grid = Some(GuiRemoteGrid { cols: 1200, rows: 24 });
+        snapshot.remote_grid = Some(GuiRemoteGrid {
+            cols: 1200,
+            rows: 24,
+        });
         let line = encode_gui_relay_state_line("token", &snapshot).unwrap();
-        assert_eq!(decode_gui_relay_state_line(&line).unwrap().snapshot, snapshot);
+        assert_eq!(
+            decode_gui_relay_state_line(&line).unwrap().snapshot,
+            snapshot
+        );
         assert_eq!(snapshot.state, GuiRelayState::Paired);
     }
 
@@ -790,13 +960,120 @@ mod tests {
     }
 
     #[test]
-    fn workspace_terminal_event_round_trips_binary_output() {
-        let message = GuiWorkspaceTerminalMessage::Event(
-            GuiWorkspaceTerminalEvent::Output {
-                shell_id: "shell-2".to_string(),
-                bytes: vec![0, 1, 2, 0xff],
+    fn full_workspace_bridge_queue_resyncs_without_blocking_relay_output() {
+        let screen = Mutex::new(GuiWorkspaceScreen {
+            shell_id: None,
+            parser: None,
+            exited: None,
+            needs_resync: false,
+        });
+        let (sender, receiver) = sync_channel(1);
+        let shell_id = "shell-1".to_string();
+        queue_workspace_event(
+            &sender,
+            &screen,
+            GuiWorkspaceTerminalEvent::Started {
+                shell_id: shell_id.clone(),
+                cols: 8,
+                rows: 2,
             },
         );
+        queue_workspace_event(
+            &sender,
+            &screen,
+            GuiWorkspaceTerminalEvent::Output {
+                shell_id: shell_id.clone(),
+                bytes: b"first".to_vec(),
+            },
+        );
+        queue_workspace_event(
+            &sender,
+            &screen,
+            GuiWorkspaceTerminalEvent::Output {
+                shell_id: shell_id.clone(),
+                bytes: b"second".to_vec(),
+            },
+        );
+        assert!(screen.lock().unwrap().needs_resync);
+        let events = workspace_resync_events(&screen, &receiver);
+        assert!(matches!(
+            events.first(),
+            Some(GuiWorkspaceTerminalEvent::Started { .. })
+        ));
+        assert!(receiver.try_recv().is_err());
+        let mut restored = vt100::Parser::new(2, 8, 0);
+        for event in events {
+            if let GuiWorkspaceTerminalEvent::Output { bytes, .. } = event {
+                restored.process(&bytes);
+            }
+        }
+        let expected = screen
+            .lock()
+            .unwrap()
+            .parser
+            .as_ref()
+            .unwrap()
+            .screen()
+            .clone();
+        assert_eq!(restored.screen().contents(), expected.contents());
+        queue_workspace_event(
+            &sender,
+            &screen,
+            GuiWorkspaceTerminalEvent::Output {
+                shell_id,
+                bytes: b"ok".to_vec(),
+            },
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(GuiWorkspaceTerminalEvent::Output { .. })
+        ));
+    }
+
+    #[test]
+    fn workspace_keyframe_chunks_fit_authenticated_bridge_frames() {
+        let mut screen = GuiWorkspaceScreen {
+            shell_id: None,
+            parser: None,
+            exited: None,
+            needs_resync: false,
+        };
+        screen.observe(&GuiWorkspaceTerminalEvent::Started {
+            shell_id: "large-shell".into(),
+            cols: 512,
+            rows: 256,
+        });
+        let bytes = b"x".repeat(512 * 256);
+        screen.observe(&GuiWorkspaceTerminalEvent::Output {
+            shell_id: "large-shell".into(),
+            bytes,
+        });
+        let events = screen.keyframe_events();
+        assert!(events.len() > 2);
+        let mut restored = vt100::Parser::new(256, 512, 0);
+        for event in events {
+            let line = encode_gui_workspace_terminal_line(
+                "token",
+                &GuiWorkspaceTerminalMessage::Event(event.clone()),
+            )
+            .unwrap();
+            assert!(line.len() <= 512 * 1024);
+            if let GuiWorkspaceTerminalEvent::Output { bytes, .. } = event {
+                restored.process(&bytes);
+            }
+        }
+        assert_eq!(
+            restored.screen().contents(),
+            screen.parser.unwrap().screen().contents()
+        );
+    }
+
+    #[test]
+    fn workspace_terminal_event_round_trips_binary_output() {
+        let message = GuiWorkspaceTerminalMessage::Event(GuiWorkspaceTerminalEvent::Output {
+            shell_id: "shell-2".to_string(),
+            bytes: vec![0, 1, 2, 0xff],
+        });
 
         let line = encode_gui_workspace_terminal_line("workspace-token", &message).unwrap();
         let decoded = decode_gui_workspace_terminal_line(&line).unwrap();
@@ -814,7 +1091,10 @@ mod tests {
             GuiWorkspaceTerminalCommand::Input {
                 bytes: b"top\r".to_vec(),
             },
-            GuiWorkspaceTerminalCommand::Resize { cols: 100, rows: 30 },
+            GuiWorkspaceTerminalCommand::Resize {
+                cols: 100,
+                rows: 30,
+            },
             GuiWorkspaceTerminalCommand::Detach,
             GuiWorkspaceTerminalCommand::Close,
         ];

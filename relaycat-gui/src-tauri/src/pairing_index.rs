@@ -100,6 +100,17 @@ pub fn known_projects(store: &RecentStore) -> Result<Vec<PathBuf>, String> {
     known_projects_from_path(&index_path()?, store)
 }
 
+pub fn known_projects_for_cleanup(
+    store: &RecentStore,
+    needed: bool,
+) -> Result<Vec<PathBuf>, String> {
+    if needed {
+        known_projects(store)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 fn known_projects_from_path(path: &Path, store: &RecentStore) -> Result<Vec<PathBuf>, String> {
     let mut projects = load(path)?;
     let mut seen: HashSet<PathBuf> = projects.iter().cloned().collect();
@@ -139,6 +150,29 @@ pub fn paired_kinds(project: &Path) -> Result<Vec<SessionKind>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrelated_cleanup_does_not_read_a_corrupt_pairing_index() {
+        let root = std::env::temp_dir().join(format!(
+            "relaycat-corrupt-index-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let index = root.join("paired_projects.json");
+        fs::write(&index, "not json").unwrap();
+        let store = RecentStore::new(Vec::new());
+        assert!(known_projects_from_path(&index, &store).is_err());
+        assert!(
+            known_projects_for_cleanup(&store, false)
+                .unwrap()
+                .is_empty()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn stored_projects_survive_independent_recent_removal() {
