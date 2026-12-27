@@ -1,4 +1,4 @@
-use relaycat_protocol::{AppJoinIntent, Direction, OuterFrame, RelayErrorCode, Role};
+use relaycat_protocol::{AppJoinIntent, Direction, OuterFrame, Role};
 use relaycat_relay::hub::{AdmissionCheck, CloseSignal, Hub, HubError, JoinRequest, QueuedFrame};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -187,14 +187,17 @@ async fn global_queue_budget_evicts_and_releases_charge_when_receiver_drops() {
     };
     hub.forward("room-budget", Role::Cli, 1, frame(1))
         .expect("first frame fits budget");
-    assert_eq!(hub.stats().queued_bytes, 600_000);
+    assert_eq!(
+        hub.stats().queued_bytes,
+        600_000 + "room-budget".len() + 128
+    );
 
     hub.forward("room-budget", Role::Cli, 1, frame(2))
         .expect("budget eviction is not fatal");
     let stats = hub.stats();
     assert_eq!(stats.app_connected_total, 0);
     assert_eq!(stats.global_queue_budget_evictions_total, 1);
-    assert_eq!(stats.queued_bytes, 600_000);
+    assert_eq!(stats.queued_bytes, 600_000 + "room-budget".len() + 128);
 
     drop(app_rx);
     assert_eq!(hub.stats().queued_bytes, 0);
@@ -249,7 +252,10 @@ async fn slow_consumer_eviction_sends_close_signal_and_records_metrics() {
     assert_eq!(stats.slow_consumer_evictions_total, 1);
     assert_eq!(stats.slow_consumer_evictions_app, 1);
     assert_eq!(stats.slow_consumer_evictions_cli, 0);
-    assert_eq!(stats.slow_consumer_discarded_bytes, 3);
+    assert_eq!(
+        stats.slow_consumer_discarded_bytes,
+        (3 + "room-1".len() + 128) as u64
+    );
     assert_eq!(stats.outbound_queue_high_water, 1);
 }
 
@@ -509,8 +515,8 @@ async fn cli_transport_leave_notifies_app_to_stop() {
     assert_eq!(
         received_frame(
             tokio::time::timeout(std::time::Duration::from_millis(200), app_rx.recv())
-            .await
-            .expect("app should be notified when cli leaves"),
+                .await
+                .expect("app should be notified when cli leaves"),
         ),
         Some(OuterFrame::PeerLeft { role: Role::Cli })
     );
@@ -633,9 +639,9 @@ async fn app_join_without_cli_is_rejected_without_creating_room() {
 }
 
 #[tokio::test]
-async fn cleanup_inactive_rooms_drops_expired_rooms() {
+async fn cleanup_does_not_expire_idle_connected_cli() {
     let hub = Hub::default();
-    let (cli_tx, mut cli_rx) = mpsc::channel(64);
+    let (cli_tx, _cli_rx) = mpsc::channel(64);
 
     hub.join(JoinRequest::new(
         "room-1",
@@ -650,16 +656,10 @@ async fn cleanup_inactive_rooms_drops_expired_rooms() {
     assert_eq!(hub.cleanup_inactive_rooms(Duration::from_secs(60)), 0);
     assert_eq!(hub.room_count(), 1);
 
-    assert_eq!(hub.cleanup_inactive_rooms(Duration::ZERO), 1);
+    assert_eq!(hub.cleanup_inactive_rooms(Duration::ZERO), 0);
+    assert_eq!(hub.room_count(), 1);
+    hub.leave("room-1", Role::Cli, 1);
     assert_eq!(hub.room_count(), 0);
-    assert_eq!(
-        received_frame(cli_rx.recv().await),
-        Some(OuterFrame::Error {
-            message: "room expired".to_string(),
-            code: Some(RelayErrorCode::RoomExpired),
-        })
-    );
-    assert!(cli_rx.recv().await.is_none());
 }
 
 #[tokio::test]
@@ -718,7 +718,10 @@ async fn app_rejoin_evicts_old_app_and_sends_new_peer_joined_to_cli() {
     );
 
     // Old app receives Evicted so it can surface "另一台设备已连接" and not auto-retry.
-    assert_eq!(received_frame(app_old_rx.recv().await), Some(OuterFrame::Evicted));
+    assert_eq!(
+        received_frame(app_old_rx.recv().await),
+        Some(OuterFrame::Evicted)
+    );
 }
 
 #[tokio::test]
@@ -1029,7 +1032,7 @@ async fn cli_rejoin_evicts_old_cli_and_notifies_app() {
 }
 
 #[tokio::test]
-async fn cleanup_inactive_rooms_notifies_connected_peers_before_removal() {
+async fn cleanup_does_not_expire_idle_connected_pair() {
     let hub = Hub::default();
     let (cli_tx, mut cli_rx) = mpsc::channel(64);
     let (app_tx, mut app_rx) = mpsc::channel(64);
@@ -1067,22 +1070,84 @@ async fn cleanup_inactive_rooms_notifies_connected_peers_before_removal() {
     // The app also received a PeerJoined describing the CLI when it joined.
     let _ = app_rx.recv().await;
 
+    assert_eq!(hub.cleanup_inactive_rooms(Duration::ZERO), 0);
+    assert_eq!(hub.room_count(), 1);
+    assert!(cli_rx.try_recv().is_err());
+    assert!(app_rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn ack_room_id_bytes_are_charged_to_global_queue_budget() {
+    let hub = Hub::new(relaycat_relay::server::MAX_BINARY_FRAME_BYTES);
+    let (cli_tx, _cli_rx) = mpsc::channel(8);
+    let (app_tx, mut app_rx) = mpsc::channel(8);
+    hub.join(JoinRequest::new(
+        "room",
+        Role::Cli,
+        1,
+        [1; 32],
+        None,
+        cli_tx,
+    ))
+    .unwrap();
+    hub.join(JoinRequest::new(
+        "room",
+        Role::App,
+        2,
+        [2; 32],
+        None,
+        app_tx,
+    ))
+    .unwrap();
+    let _ = app_rx.recv().await;
+    let frame = || OuterFrame::Ack {
+        room_id: "a".repeat(600_000),
+        direction: Direction::CliToApp,
+        seq: 1,
+    };
+    hub.forward("room", Role::Cli, 1, frame()).unwrap();
+    assert_eq!(hub.stats().queued_bytes, 600_128);
+    hub.forward("room", Role::Cli, 1, frame()).unwrap();
+    assert_eq!(hub.stats().global_queue_budget_evictions_total, 1);
+    assert_eq!(hub.stats().queued_bytes, 600_128);
+    drop(app_rx);
+    assert_eq!(hub.stats().queued_bytes, 0);
+}
+
+#[tokio::test]
+async fn eviction_closes_sender_when_peer_left_cannot_be_delivered() {
+    let hub = Hub::default();
+    let (cli_tx, _cli_rx) = mpsc::channel(1);
+    let (cli_close_tx, mut cli_close_rx) = mpsc::channel(1);
+    let (app_tx, _app_rx) = mpsc::channel(1);
+    hub.join(
+        JoinRequest::new("room", Role::Cli, 1, [1; 32], None, cli_tx)
+            .with_close_signal(cli_close_tx),
+    )
+    .unwrap();
+    hub.join(JoinRequest::new(
+        "room",
+        Role::App,
+        2,
+        [2; 32],
+        None,
+        app_tx,
+    ))
+    .unwrap();
+    hub.forward(
+        "room",
+        Role::Cli,
+        1,
+        OuterFrame::Ack {
+            room_id: "room".to_string(),
+            direction: Direction::CliToApp,
+            seq: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(cli_close_rx.recv().await, Some(CloseSignal::SlowConsumer));
+    assert_eq!(hub.room_count(), 1);
+    assert_eq!(hub.stats().cli_connected_total, 0);
+    assert_eq!(hub.stats().app_connected_total, 0);
     assert_eq!(hub.cleanup_inactive_rooms(Duration::ZERO), 1);
-    assert_eq!(hub.room_count(), 0);
-    assert_eq!(
-        received_frame(cli_rx.recv().await),
-        Some(OuterFrame::Error {
-            message: "room expired".to_string(),
-            code: Some(RelayErrorCode::RoomExpired),
-        })
-    );
-    assert_eq!(
-        received_frame(app_rx.recv().await),
-        Some(OuterFrame::Error {
-            message: "room expired".to_string(),
-            code: Some(RelayErrorCode::RoomExpired),
-        })
-    );
-    assert!(cli_rx.recv().await.is_none());
-    assert!(app_rx.recv().await.is_none());
 }

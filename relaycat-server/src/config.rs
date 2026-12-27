@@ -1,6 +1,6 @@
 use std::{fs, path::Path};
 
-use anyhow::Context;
+use anyhow::{Context, ensure};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -85,7 +85,45 @@ impl RelayConfig {
         let path = path.as_ref();
         let text = fs::read_to_string(path)
             .with_context(|| format!("failed to read config {}", path.display()))?;
-        serde_yaml::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
+        let config: Self = serde_yaml::from_str(&text)
+            .with_context(|| format!("failed to parse {}", path.display()))?;
+        config
+            .validate()
+            .with_context(|| format!("invalid config {}", path.display()))?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let limits = &self.limits;
+        ensure!(
+            limits.max_concurrent_connections > 0,
+            "max_concurrent_connections must be positive"
+        );
+        ensure!(
+            limits.max_connections_per_ip > 0,
+            "max_connections_per_ip must be positive"
+        );
+        ensure!(
+            limits.inbound_messages_per_second > 0,
+            "inbound_messages_per_second must be positive"
+        );
+        ensure!(
+            limits.inbound_bytes_per_second > 0,
+            "inbound_bytes_per_second must be positive"
+        );
+        ensure!(
+            (1..=1024).contains(&limits.outbound_channel_capacity),
+            "outbound_channel_capacity must be between 1 and 1024"
+        );
+        ensure!(
+            (1..=crate::server::MAX_BINARY_FRAME_BYTES).contains(&limits.max_binary_frame_bytes),
+            "max_binary_frame_bytes exceeds protocol size or is zero"
+        );
+        ensure!(
+            limits.max_queued_bytes >= limits.max_binary_frame_bytes,
+            "max_queued_bytes must fit at least one frame"
+        );
+        Ok(())
     }
 
     pub fn rtasr(&self) -> Option<&XfyunRtasrConfig> {
@@ -177,10 +215,7 @@ xfyun:
             config.limits.max_binary_frame_bytes,
             crate::server::MAX_BINARY_FRAME_BYTES
         );
-        assert_eq!(
-            config.limits.max_queued_bytes,
-            256 * 1024 * 1024
-        );
+        assert_eq!(config.limits.max_queued_bytes, 256 * 1024 * 1024);
     }
 
     #[test]
@@ -232,5 +267,22 @@ xfyun:
         .expect("parse yaml");
 
         assert_eq!(config.rtasr(), None);
+    }
+    #[test]
+    fn invalid_limits_fail_fast() {
+        let mut config = RelayConfig::default();
+        config.limits.max_concurrent_connections = 0;
+        assert!(config.validate().is_err());
+        config.limits.max_concurrent_connections = 1;
+        config.limits.outbound_channel_capacity = 0;
+        assert!(config.validate().is_err());
+        config.limits.outbound_channel_capacity = 1;
+        config.limits.max_binary_frame_bytes = crate::server::MAX_BINARY_FRAME_BYTES + 1;
+        assert!(config.validate().is_err());
+        config.limits.max_binary_frame_bytes = crate::server::MAX_BINARY_FRAME_BYTES;
+        config.limits.max_queued_bytes = 0;
+        assert!(config.validate().is_err());
+        config.limits.max_queued_bytes = crate::server::MAX_BINARY_FRAME_BYTES;
+        assert!(config.validate().is_ok());
     }
 }
