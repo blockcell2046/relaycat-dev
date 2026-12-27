@@ -62,5 +62,5 @@ pub use callbacks::Callbacks;
 pub use cell::Cell;
 pub use parser::Parser;
 pub use screen::{
-    MouseProtocolEncoding, MouseProtocolMode, Screen, ScrollbackRow, ScrollbackUpdate,
+    CursorStyle, MouseProtocolEncoding, MouseProtocolMode, Screen, ScrollbackRow, ScrollbackUpdate,
 };

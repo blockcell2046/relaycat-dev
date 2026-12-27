@@ -90,6 +90,28 @@ fn assert_large_truecolor_batch_is_bounded(incremental_attrs: bool) {
 }
 
 #[test]
+fn virtual_screen_preserves_strikethrough_and_cursor_shape() {
+    let mut core = TerminalCore::new(TerminalCoreConfig {
+        terminal_run_id: "styled".into(),
+        cols: 30,
+        rows: 2,
+        patch_retention: 8,
+    });
+    core.feed_vt_bytes_batch(b"\x1b[9mStrike\x1b[29mPlain\x1b[6 q");
+    let snapshot = core.snapshot();
+    assert_eq!(snapshot.cursor.style, relaycat_protocol::CursorStyle::Bar);
+    let first = &snapshot.screen_rows[0].cells[0];
+    assert!(snapshot.attrs[first.attr_id as usize].strikethrough);
+    let last = snapshot.screen_rows[0].cells.last().unwrap();
+    assert!(!snapshot.attrs[last.attr_id as usize].strikethrough);
+
+    core.feed_vt_bytes_batch(b"\x1b[4 q");
+    assert_eq!(core.snapshot().cursor.style, relaycat_protocol::CursorStyle::Underline);
+    core.feed_vt_bytes_batch(b"\x1b[2 q");
+    assert_eq!(core.snapshot().cursor.style, relaycat_protocol::CursorStyle::Block);
+}
+
+#[test]
 fn terminal_core_initial_snapshot_is_complete_keyframe() {
     let mut core = TerminalCore::new(TerminalCoreConfig {
         terminal_run_id: "run-1".to_string(),

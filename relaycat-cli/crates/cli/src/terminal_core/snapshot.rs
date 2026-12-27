@@ -21,7 +21,7 @@ impl TerminalCore {
         } else {
             self.snapshot_emitted = true;
         }
-        self.retained_patches.clear();
+        self.clear_retained_patches();
         // The snapshot carries the full attribute table, so subsequent patches
         // only need to re-send entries added after this point.
         self.emitted_attrs_len = self.attrs.len();
@@ -286,7 +286,7 @@ impl TerminalCore {
             self.active_snapshot_id = plan.snapshot.snapshot_id;
         }
         self.state_seq = plan.final_state_seq;
-        self.retained_patches.clear();
+        self.clear_retained_patches();
         for patch in &plan.patches {
             self.retain_patch(patch.clone());
         }
@@ -345,7 +345,7 @@ impl TerminalCore {
         self.next_snapshot_id = self.next_snapshot_id.saturating_add(1);
         self.snapshot_emitted = true;
         self.state_seq = 0;
-        self.retained_patches.clear();
+        self.clear_retained_patches();
         // Apply the new history budget before resizing retained rows to the new
         // width, then synchronize the visible grid and pending scrollback.
         self.parser
@@ -397,7 +397,10 @@ impl TerminalCore {
             .front()
             .is_some_and(|patch| patch.to_state_seq <= ack.applied_state_seq)
         {
-            self.retained_patches.pop_front();
+            if let Some(patch) = self.retained_patches.pop_front() {
+                self.retained_patch_bytes = self.retained_patch_bytes
+                    .saturating_sub(terminal_patch_v2_encoded_len(&patch));
+            }
         }
     }
 
@@ -533,13 +536,28 @@ impl TerminalCore {
         snapshot
     }
 
+    pub(crate) fn clear_retained_patches(&mut self) {
+        self.retained_patches.clear();
+        self.retained_patch_bytes = 0;
+    }
+
     pub(crate) fn retain_patch(&mut self, patch: TerminalPatchV2) {
         if self.patch_retention == 0 {
             return;
         }
+        let bytes = terminal_patch_v2_encoded_len(&patch);
+        if bytes > TERMINAL_RETAINED_PATCH_MAX_BYTES {
+            self.clear_retained_patches();
+            return;
+        }
+        self.retained_patch_bytes += bytes;
         self.retained_patches.push_back(patch);
-        while self.retained_patches.len() > self.patch_retention {
-            self.retained_patches.pop_front();
+        while self.retained_patches.len() > self.patch_retention
+            || self.retained_patch_bytes > TERMINAL_RETAINED_PATCH_MAX_BYTES
+        {
+            if let Some(evicted) = self.retained_patches.pop_front() {
+                self.retained_patch_bytes -= terminal_patch_v2_encoded_len(&evicted);
+            }
         }
     }
 }

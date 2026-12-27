@@ -105,6 +105,18 @@ pub struct ScrollbackUpdate {
     pub rows: Vec<ScrollbackRow>,
 }
 
+/// Cursor shape selected by DECSCUSR (blink variants share one shape).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CursorStyle {
+    /// Block cursor.
+    #[default]
+    Block,
+    /// Underline cursor.
+    Underline,
+    /// Vertical bar cursor.
+    Bar,
+}
+
 /// Represents the overall terminal state.
 ///
 /// Cloning a screen copies its terminal state and scrollback-capture setting,
@@ -118,6 +130,7 @@ pub struct Screen {
     saved_attrs: crate::attrs::Attrs,
 
     modes: u8,
+    cursor_style: CursorStyle,
     mouse_protocol_mode: MouseProtocolMode,
     mouse_protocol_encoding: MouseProtocolEncoding,
     scrollback_cleared: bool,
@@ -131,6 +144,7 @@ impl Clone for Screen {
             attrs: self.attrs,
             saved_attrs: self.saved_attrs,
             modes: self.modes,
+            cursor_style: self.cursor_style,
             mouse_protocol_mode: self.mouse_protocol_mode,
             mouse_protocol_encoding: self.mouse_protocol_encoding,
             scrollback_cleared: false,
@@ -150,6 +164,7 @@ impl Screen {
             saved_attrs: crate::attrs::Attrs::default(),
 
             modes: 0,
+            cursor_style: CursorStyle::Block,
             mouse_protocol_mode: MouseProtocolMode::default(),
             mouse_protocol_encoding: MouseProtocolEncoding::default(),
             scrollback_cleared: false,
@@ -358,6 +373,9 @@ impl Screen {
     }
 
     fn write_contents_formatted(&self, contents: &mut Vec<u8>) {
+        if self.cursor_style != CursorStyle::Block {
+            self.write_cursor_style_formatted(contents);
+        }
         crate::term::HideCursor::new(self.hide_cursor()).write_buf(contents);
         let prev_attrs = self.grid().write_contents_formatted(contents);
         self.attrs.write_escape_code_diff(contents, &prev_attrs);
@@ -408,6 +426,9 @@ impl Screen {
     }
 
     fn write_contents_diff(&self, contents: &mut Vec<u8>, prev: &Self) {
+        if self.cursor_style != prev.cursor_style {
+            self.write_cursor_style_formatted(contents);
+        }
         if self.hide_cursor() != prev.hide_cursor() {
             crate::term::HideCursor::new(self.hide_cursor()).write_buf(contents);
         }
@@ -581,6 +602,9 @@ impl Screen {
     }
 
     fn write_cursor_state_formatted(&self, contents: &mut Vec<u8>) {
+        if self.cursor_style != CursorStyle::Block {
+            self.write_cursor_style_formatted(contents);
+        }
         crate::term::HideCursor::new(self.hide_cursor()).write_buf(contents);
         self.grid()
             .write_cursor_position_formatted(contents, None, None);
@@ -636,6 +660,32 @@ impl Screen {
     #[must_use]
     pub fn bracketed_paste(&self) -> bool {
         self.mode(MODE_BRACKETED_PASTE)
+    }
+
+    /// Returns the cursor shape selected by DECSCUSR.
+    #[must_use]
+    pub fn cursor_style(&self) -> CursorStyle {
+        self.cursor_style
+    }
+
+    fn write_cursor_style_formatted(&self, contents: &mut Vec<u8>) {
+        contents.extend_from_slice(match self.cursor_style {
+            CursorStyle::Block => b"\x1b[2 q",
+            CursorStyle::Underline => b"\x1b[4 q",
+            CursorStyle::Bar => b"\x1b[6 q",
+        });
+    }
+
+    pub(crate) fn decscusr(&mut self, code: u16, unhandled: impl FnOnce(&mut Self)) {
+        self.cursor_style = match code {
+            0..=2 => CursorStyle::Block,
+            3 | 4 => CursorStyle::Underline,
+            5 | 6 => CursorStyle::Bar,
+            _ => {
+                unhandled(self);
+                return;
+            }
+        };
     }
 
     /// Returns the currently active [`MouseProtocolMode`].
@@ -1306,10 +1356,12 @@ impl Screen {
                 [3] => self.attrs.set_italic(true),
                 [4] => self.attrs.set_underline(true),
                 [7] => self.attrs.set_inverse(true),
+                [9] => self.attrs.set_strikethrough(true),
                 [22] => self.attrs.set_normal_intensity(),
                 [23] => self.attrs.set_italic(false),
                 [24] => self.attrs.set_underline(false),
                 [27] => self.attrs.set_inverse(false),
+                [29] => self.attrs.set_strikethrough(false),
                 [n] if (30..=37).contains(n) => {
                     self.attrs.fgcolor = crate::Color::Idx(to_u8!(*n) - 30);
                 }
@@ -1400,6 +1452,24 @@ mod tests {
             }
         }
         text.trim_end().to_string()
+    }
+
+    #[test]
+    fn formatted_state_restores_strikethrough_and_cursor_shape() {
+        let mut original = crate::Parser::new(2, 20, 0);
+        original.process(b"\x1b[9mstrike\x1b[29mplain\x1b[6 q");
+        assert!(original.screen().cell(0, 0).unwrap().strikethrough());
+        assert!(!original.screen().cell(0, 6).unwrap().strikethrough());
+        assert_eq!(original.screen().cursor_style(), super::CursorStyle::Bar);
+
+        let mut restored = crate::Parser::new(2, 20, 0);
+        restored.process(&original.screen().state_formatted());
+        assert!(restored.screen().cell(0, 0).unwrap().strikethrough());
+        assert!(!restored.screen().cell(0, 6).unwrap().strikethrough());
+        assert_eq!(restored.screen().cursor_style(), super::CursorStyle::Bar);
+
+        original.process(b"\x1b[2 q\x1bc");
+        assert_eq!(original.screen().cursor_style(), super::CursorStyle::Block);
     }
 
     #[test]

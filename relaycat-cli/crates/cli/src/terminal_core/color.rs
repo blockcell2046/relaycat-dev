@@ -103,7 +103,7 @@ pub(crate) fn cell_attr_from_vt_cell(cell: &vt100::Cell) -> CellAttr {
         italic: cell.italic(),
         underline: cell.underline(),
         inverse: cell.inverse(),
-        strikethrough: false,
+        strikethrough: cell.strikethrough(),
         dim: cell.dim(),
     }
 }
